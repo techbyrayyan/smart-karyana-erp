@@ -30,6 +30,8 @@ export default function AddProductPage() {
   const [minStockAlert, setMinStockAlert] = useState('5');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [successNotice, setSuccessNotice] = useState('');
+  const [ambiguousCandidates, setAmbiguousCandidates] = useState([]);
 
   // Variations list
   const [variations, setVariations] = useState([
@@ -158,9 +160,9 @@ export default function AddProductPage() {
     });
   };
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  const submitProduct = async ({ matchedProductId = null, forceCreateNew = false } = {}) => {
     setError('');
+    setSuccessNotice('');
 
     if (!category.trim()) {
       setError('Please select or create a Category (e.g. Rice, Atta, Ghee)');
@@ -189,6 +191,8 @@ export default function AddProductPage() {
         currentStock: Number(currentStock) || 0,
         unit,
         minStockAlert: Number(minStockAlert) || 5,
+        matchedProductId,
+        forceCreateNew,
         variations: variations.map((v) => ({
           name: v.name || `${v.multiplier} ${v.unit}`,
           unit: v.unit || unit,
@@ -200,21 +204,69 @@ export default function AddProductPage() {
 
       const res = await productApi.create(payload);
       if (res.success) {
-        router.push('/dashboard/products');
+        setAmbiguousCandidates([]);
+        if (res.mergedIntoExisting) {
+          setSuccessNotice(res.message || 'Existing product updated cleanly!');
+          setTimeout(() => router.push('/dashboard/products'), 1100);
+        } else {
+          router.push('/dashboard/products');
+        }
       }
     } catch (err) {
+      if (err.status === 409 && err.data?.requiresProductSelection) {
+        setAmbiguousCandidates(err.data.candidates || []);
+      }
       setError(err.message || 'Failed to save product');
     } finally {
       setLoading(false);
     }
   };
 
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    await submitProduct();
+  };
+
   return (
     <MobileAppShell title={t('addProduct')} showBack={true}>
       <form onSubmit={handleSubmit} className="space-y-4">
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl">
-            {error}
+          <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl space-y-2">
+            <p>{error}</p>
+            {ambiguousCandidates.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                <p className="font-bold text-gray-800">Select an existing product to add stock to:</p>
+                {ambiguousCandidates.map((c) => (
+                  <button
+                    key={c._id}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => submitProduct({ matchedProductId: c._id })}
+                    className="w-full text-left px-3 py-2 bg-white border border-amber-300 hover:bg-amber-50 rounded-lg text-xs flex items-center justify-between"
+                  >
+                    <span className="font-bold text-gray-900">
+                      #{c.productId} {c.name} {c.nameUrdu ? `(${c.nameUrdu})` : ''}
+                    </span>
+                    <span className="text-[11px] font-semibold text-emerald-700">
+                      Stock: {c.currentStock} {c.unit}
+                    </span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => submitProduct({ forceCreateNew: true })}
+                  className="w-full py-2 bg-gray-800 hover:bg-gray-900 text-white font-bold rounded-lg text-[11px]"
+                >
+                  Create as Separate New Product Anyway
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+        {successNotice && (
+          <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-xs rounded-xl">
+            {successNotice}
           </div>
         )}
 
@@ -564,7 +616,7 @@ export default function AddProductPage() {
           ) : (
             <>
               <Check className="w-4 h-4 stroke-[3]" />
-              <span>Save Product Under "{category || 'Category'}"</span>
+              <span>Save Product Under &quot;{category || 'Category'}&quot;</span>
             </>
           )}
         </button>

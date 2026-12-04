@@ -2,6 +2,12 @@ import mongoose from 'mongoose';
 
 const auditLogSchema = new mongoose.Schema(
   {
+    shopId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ShopProfile',
+      default: null,
+      index: true,
+    },
     action: {
       type: String,
       required: true,

@@ -1,14 +1,15 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import MobileAppShell from '../../../../components/layout/MobileAppShell';
 import { useLanguage } from '../../../../context/LanguageContext';
 import { useAuth } from '../../../../context/AuthContext';
 import { productApi, customerApi, saleApi, categoryApi, aiInvoiceApi } from '../../../../lib/api';
 import ThermalReceipt from '../../../../components/receipt/ThermalReceipt';
-import { getProductImage } from '../../../../lib/productImages';
 import { calculateLinePrice, WEIGHT_PRESETS, getProductUnitType } from '../../../../lib/pricingCalculator';
+import { getUnitDimension, normalizeUnitName, resolveUnitConversion } from '../../../../lib/unitConverter';
 import {
   Search,
   Plus,
@@ -41,6 +42,9 @@ export default function NewSalePage() {
   // Search & Products
   const [productSearch, setProductSearch] = useState('');
   const [products, setProducts] = useState([]);
+  const [outOfStockProducts, setOutOfStockProducts] = useState([]);
+  const [showOutOfStock, setShowOutOfStock] = useState(false);
+  const [finishedAlertItems, setFinishedAlertItems] = useState([]);
   const [categories, setCategories] = useState([]);
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [selectedProduct, setSelectedProduct] = useState(null); // for variation selection modal
@@ -61,29 +65,49 @@ export default function NewSalePage() {
   const [weightCalcUnitMode, setWeightCalcUnitMode] = useState('gram'); // 'gram' | 'kg'
   const [weightCalcEditingIndex, setWeightCalcEditingIndex] = useState(null);
 
-  const openWeightCalculator = (product, editingIndex = null, initialGrams = 1000) => {
+  const openWeightCalculator = (product, editingIndex = null, initialAmount = 1000) => {
+    const isVol = getUnitDimension(product?.unit || '') === 'volume';
     setWeightCalcProduct(product);
     setWeightCalcEditingIndex(editingIndex);
-    setWeightCalcCustomGrams(String(initialGrams));
-    setWeightCalcUnitMode('gram');
+    setWeightCalcCustomGrams(String(initialAmount));
+    setWeightCalcUnitMode(isVol ? 'ml' : 'gram');
   };
 
   const handleApplyWeightCalculator = () => {
     if (!weightCalcProduct) return;
     const rawVal = Number(weightCalcCustomGrams) || 0;
-    const grams = weightCalcUnitMode === 'kg' ? rawVal * 1000 : rawVal;
-    if (grams <= 0) return;
+    const isSmallUnit = weightCalcUnitMode === 'gram' || weightCalcUnitMode === 'ml';
+    const smallAmount = isSmallUnit ? rawVal : rawVal * 1000;
+    if (smallAmount <= 0) return;
+
+    const prodBaseUnit = normalizeUnitName(weightCalcProduct.unit || 'KG') || 'KG';
+    const isVol = getUnitDimension(prodBaseUnit) === 'volume';
+    const inputUnit = isVol ? (weightCalcUnitMode === 'liter' ? 'Liter' : 'ML') : (weightCalcUnitMode === 'kg' ? 'KG' : 'Gram');
+
+    const conv = resolveUnitConversion({
+      quantity: rawVal,
+      invoiceUnit: inputUnit,
+      targetBaseUnit: prodBaseUnit,
+      productVariations: weightCalcProduct.variations || [],
+    });
+    const baseQty = conv.ok ? conv.baseQuantity : smallAmount / 1000;
 
     const basePrice = Number(weightCalcProduct.pricePerUnit || weightCalcProduct.sellingPrice || 0);
     const calc = calculateLinePrice({
       pricePerUnit: basePrice,
-      quantity: grams,
-      unit: 'Gram',
+      quantity: rawVal,
+      unit: inputUnit,
       unitType: 'weight',
+      baseUnit: prodBaseUnit,
     });
 
-    const kgQty = grams / 1000;
-    const displayName = grams >= 1000 && grams % 1000 === 0 ? `${grams / 1000} KG` : `${grams} Gram`;
+    const displayName = isVol
+      ? smallAmount >= 1000 && smallAmount % 1000 === 0
+        ? `${smallAmount / 1000} Liter`
+        : `${smallAmount} ML`
+      : smallAmount >= 1000 && smallAmount % 1000 === 0
+        ? `${smallAmount / 1000} KG`
+        : `${smallAmount} Gram`;
 
     if (weightCalcEditingIndex !== null) {
       setCart((prev) => {
@@ -91,9 +115,11 @@ export default function NewSalePage() {
         copy[weightCalcEditingIndex] = {
           ...copy[weightCalcEditingIndex],
           variationName: displayName,
-          quantity: kgQty,
-          grams: grams,
-          unit: 'KG',
+          quantity: baseQty,
+          grams: isVol ? undefined : smallAmount,
+          ml: isVol ? smallAmount : undefined,
+          unit: prodBaseUnit,
+          multiplier: 1, // quantity is already normalized to product baseUnit!
           unitPrice: basePrice,
           lineTotal: calc.lineTotal,
         };
@@ -107,13 +133,13 @@ export default function NewSalePage() {
           productId: weightCalcProduct.productId || null,
           productName: weightCalcProduct.name,
           variationName: displayName,
-          quantity: kgQty,
-          grams: grams,
-          unit: 'KG',
-          multiplier: kgQty,
+          quantity: baseQty,
+          grams: isVol ? undefined : smallAmount,
+          ml: isVol ? smallAmount : undefined,
+          unit: prodBaseUnit,
+          multiplier: 1, // quantity is already normalized to product baseUnit (500g => 0.5 * 1 = 0.5 KG)
           unitPrice: basePrice,
           lineTotal: calc.lineTotal,
-          productImage: weightCalcProduct.productImage || '',
         },
       ]);
     }
@@ -137,40 +163,47 @@ export default function NewSalePage() {
   const receiptFileRef = React.useRef(null);
   const receiptCameraRef = React.useRef(null);
 
-  // Helper to convert scanned items to cart items
+  // Helper to convert scanned items to cart items (supports mass, volume Liter/ML, and piece units safely)
   const buildCartFromScannedItems = (items) => {
     return items
       .filter((item) => item._selected !== false)
       .map((item) => {
         const unitPrice = Number(item.unitPrice) || Number(item.rateListPrice) || 0;
         const quantity = Number(item.quantity) || 1;
-        const unit = item.unit || 'KG';
-        const unitType = ['kg', 'gram', 'liter', 'ml'].some((u) => unit.toLowerCase().includes(u)) ? 'weight' : 'piece';
+        const rawUnit = normalizeUnitName(item.unit || 'KG') || item.unit || 'KG';
+        const dim = getUnitDimension(rawUnit);
+        const targetBaseUnit =
+          normalizeUnitName(item.matchedProductUnit || '') ||
+          (dim === 'volume' ? 'Liter' : dim === 'mass' ? 'KG' : rawUnit);
 
-        let lineTotal = Number(item.lineTotal) || 0;
-        if (lineTotal <= 0) {
-          if (unitType === 'weight') {
-            let grams = quantity;
-            if (unit.toLowerCase().includes('kg')) grams = quantity * 1000;
-            lineTotal = Math.round(((grams / 1000) * unitPrice + Number.EPSILON) * 100) / 100;
-          } else {
-            lineTotal = Math.round((quantity * unitPrice + Number.EPSILON) * 100) / 100;
-          }
-        }
+        const conv = resolveUnitConversion({
+          quantity,
+          invoiceUnit: rawUnit,
+          targetBaseUnit,
+          productVariations: item.matchedProductVariations || [],
+        });
 
-        const displayName = unitType === 'weight'
-          ? (unit.toLowerCase().includes('gram') ? `${quantity} Gram` : `${quantity} ${unit}`)
-          : `${quantity} ${unit}`;
+        const baseQty = conv.ok ? conv.baseQuantity : quantity;
+        const calc = calculateLinePrice({
+          pricePerUnit: unitPrice,
+          quantity,
+          unit: rawUnit,
+          baseUnit: targetBaseUnit,
+        });
+
+        const lineTotal = Number(item.lineTotal) > 0 ? Number(item.lineTotal) : calc.lineTotal;
+        const displayName = `${quantity} ${rawUnit}`;
 
         return {
           product: item.matchedProductId || null,
           productId: item.matchedDisplayId || null,
           productName: item.matchedProductName || item.productName || 'Unknown Item',
           variationName: displayName,
-          quantity: unitType === 'weight' && unit.toLowerCase().includes('gram') ? quantity / 1000 : quantity,
-          grams: unitType === 'weight' ? (unit.toLowerCase().includes('gram') ? quantity : quantity * 1000) : undefined,
-          unit: unitType === 'weight' ? 'KG' : unit,
-          multiplier: 1,
+          quantity: baseQty,
+          grams: dim === 'mass' ? calc.grams : undefined,
+          ml: dim === 'volume' ? calc.ml : undefined,
+          unit: targetBaseUnit,
+          multiplier: 1, // quantity is already expressed in targetBaseUnit
           unitPrice,
           lineTotal,
           isFromReceipt: true,
@@ -261,6 +294,7 @@ export default function NewSalePage() {
 
     try {
       const formData = new FormData();
+      formData.append('mode', 'sale_parchi');
       receiptImages.forEach((img) => {
         formData.append('invoiceImages', img.file);
       });
@@ -340,24 +374,35 @@ export default function NewSalePage() {
     fetchCategories();
   }, []);
 
+  const loadPosProducts = useCallback(async () => {
+    try {
+      const params = {};
+      if (productSearch) params.search = productSearch;
+      if (selectedCategory && selectedCategory !== 'All') params.category = selectedCategory;
+
+      const res = await productApi.getAll(params);
+      if (res.success) {
+        const list = res.products || [];
+        setProducts(list);
+        // If active search yields 0 items, also check out_of_stock so cashier clearly sees finished items
+        if (list.length === 0 || showOutOfStock) {
+          const outParams = { stockStatus: 'out_of_stock' };
+          if (productSearch) outParams.search = productSearch;
+          if (selectedCategory && selectedCategory !== 'All') outParams.category = selectedCategory;
+          const outRes = await productApi.getAll(outParams);
+          if (outRes.success) setOutOfStockProducts(outRes.products || []);
+        } else {
+          setOutOfStockProducts([]);
+        }
+      }
+    } catch (e) {}
+  }, [productSearch, selectedCategory, showOutOfStock]);
+
   // Fetch products matching search & category
   useEffect(() => {
-    const fetchProducts = async () => {
-      try {
-        const params = {};
-        if (productSearch) params.search = productSearch;
-        if (selectedCategory && selectedCategory !== 'All') params.category = selectedCategory;
-
-        const res = await productApi.getAll(params);
-        if (res.success) {
-          setProducts(res.products || []);
-        }
-      } catch (e) {}
-    };
-
-    const delay = setTimeout(fetchProducts, 150);
+    const delay = setTimeout(loadPosProducts, 150);
     return () => clearTimeout(delay);
-  }, [productSearch, selectedCategory]);
+  }, [loadPosProducts]);
 
   // Fetch customers
   useEffect(() => {
@@ -486,6 +531,18 @@ export default function NewSalePage() {
       const res = await saleApi.create(payload);
       if (res.success && res.sale) {
         setCompletedSale(res.sale);
+        // Refresh POS inventory immediately and check if any sold item hit Out of Stock (0)
+        try {
+          await loadPosProducts();
+          const outRes = await productApi.getAll({ stockStatus: 'out_of_stock' });
+          if (outRes.success && Array.isArray(outRes.products)) {
+            const soldIds = new Set((res.sale.items || []).map((it) => String(it.product || '')));
+            const newlyOut = outRes.products.filter((p) => soldIds.has(String(p._id)));
+            setFinishedAlertItems(newlyOut);
+          }
+        } catch {
+          setFinishedAlertItems([]);
+        }
       } else {
         throw new Error(res.message || 'Failed to complete sale');
       }
@@ -520,6 +577,7 @@ export default function NewSalePage() {
             <button
               onClick={() => {
                 setCompletedSale(null);
+                setFinishedAlertItems([]);
                 setCart([]);
                 setDiscount('');
                 setPaidAmount('');
@@ -529,12 +587,25 @@ export default function NewSalePage() {
                 clearReceiptImages();
                 setReceiptScannedItems([]);
                 setReceiptMode(true);
+                loadPosProducts();
               }}
               className="text-xs bg-kiryana-freshGreen text-white font-bold py-1.5 px-3 rounded-xl shadow-sm"
             >
               + Next Bill
             </button>
           </div>
+
+          {finishedAlertItems.length > 0 && (
+            <div className="bg-red-50 border border-red-200 p-3 rounded-2xl text-xs text-red-800 space-y-1">
+              <p className="font-extrabold flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0" />
+                <span>Stock Finished / Out of Stock (ختم ہو گیا):</span>
+              </p>
+              <p className="text-[11px]">
+                {finishedAlertItems.map((p) => p.name).join(', ')} — removed from active POS until restocked.
+              </p>
+            </div>
+          )}
 
           {/* Thermal Receipt Print Preview */}
           <ThermalReceipt sale={completedSale} profile={profile} />
@@ -963,14 +1034,32 @@ export default function NewSalePage() {
                 {selectedCategory === 'All' ? 'All Products' : `${selectedCategory} کی آئٹمز`}
                 )
               </span>
-              <span className="text-[10px] text-gray-400 font-medium">
-                {products.length} {products.length === 1 ? 'item' : 'items'}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-gray-400 font-medium">
+                  {products.length} {products.length === 1 ? 'item' : 'items'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowOutOfStock((prev) => !prev)}
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                    showOutOfStock
+                      ? 'bg-red-50 border-red-300 text-red-700'
+                      : 'bg-gray-50 border-gray-200 text-gray-500 hover:bg-gray-100'
+                  }`}
+                >
+                  {showOutOfStock ? 'Hide Khatam' : 'Khatam Stock'}
+                </button>
+              </div>
             </div>
 
             {products.length === 0 ? (
-              <div className="py-5 text-center text-gray-400 text-xs">
-                No products found {selectedCategory !== 'All' ? `under "${selectedCategory}"` : ''}
+              <div className="py-4 text-center text-gray-400 text-xs space-y-1">
+                <p>No active in-stock products found {selectedCategory !== 'All' ? `under "${selectedCategory}"` : ''}</p>
+                {outOfStockProducts.length > 0 && (
+                  <p className="text-[11px] text-red-600 font-semibold">
+                    {outOfStockProducts.length} matching {outOfStockProducts.length === 1 ? 'item is' : 'items are'} Out of Stock (ختم ہو گیا) below.
+                  </p>
+                )}
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-0.5">
@@ -995,17 +1084,6 @@ export default function NewSalePage() {
                     }}
                     className="p-2 bg-kiryana-softBg hover:bg-emerald-50 border border-gray-200 hover:border-emerald-300 rounded-xl cursor-pointer transition-all active:scale-98 flex items-center gap-2"
                   >
-                    <div className="w-9 h-9 rounded-lg overflow-hidden bg-white flex-shrink-0 border border-gray-200">
-                      <img
-                        src={p.productImage || getProductImage(p.name, p.category)}
-                        alt={p.name}
-                        className="w-full h-full object-cover"
-                        onError={(e) => {
-                          e.target.onerror = null;
-                          e.target.src = 'https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&w=400&q=80';
-                        }}
-                      />
-                    </div>
                     <div className="flex-1 min-w-0">
                       <span className="text-xs font-bold text-gray-900 block truncate leading-tight">
                         {p.name}
@@ -1015,12 +1093,40 @@ export default function NewSalePage() {
                           Rs. {p.sellingPrice || p.pricePerUnit || p.salePrice || 0}
                         </span>
                         <span className="text-[9px] text-gray-500 font-medium">
-                          {p.currentStock} {p.unit}
+                          {p.currentStock} {normalizeUnitName(p.unit) || p.unit}
                         </span>
                       </div>
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {/* Read-only Out-of-Stock / Khatam visibility (never clickable to sell) */}
+            {(showOutOfStock || products.length === 0) && outOfStockProducts.length > 0 && (
+              <div className="pt-2 border-t border-red-100 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-bold text-red-700">
+                    Out of Stock • ختم ہو گیا ({outOfStockProducts.length})
+                  </span>
+                  <Link href="/dashboard/purchases/manual" className="text-[10px] font-bold text-kiryana-freshGreen hover:underline">
+                    + Restock Items
+                  </Link>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 max-h-32 overflow-y-auto">
+                  {outOfStockProducts.map((p) => (
+                    <div
+                      key={p._id}
+                      aria-disabled="true"
+                      className="p-2 bg-red-50/70 border border-red-200 rounded-xl opacity-75 flex items-center justify-between gap-1.5"
+                    >
+                      <span className="text-[11px] font-bold text-gray-700 truncate">{p.name}</span>
+                      <span className="text-[9px] font-extrabold text-red-700 bg-red-100 px-1.5 py-0.5 rounded-full flex-shrink-0">
+                        Khatam (0)
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
           </div>
@@ -1056,18 +1162,6 @@ export default function NewSalePage() {
                     key={idx}
                     className="flex items-center justify-between p-2.5 bg-kiryana-softBg rounded-xl border border-gray-200 gap-2"
                   >
-                    <div className="w-10 h-10 rounded-lg overflow-hidden bg-gray-100 flex-shrink-0 border border-gray-200">
-                      <img
-                        src={item.productImage || getProductImage(item.productName)}
-                        alt={item.productName}
-                        className="w-full h-full object-cover"
-                        onError={(e) => {
-                          e.target.onerror = null;
-                          e.target.src = 'https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&w=400&q=80';
-                        }}
-                      />
-                    </div>
-
                     <div className="flex-1 min-w-0 pr-1">
                       <div className="text-xs font-bold text-gray-900 truncate">{item.productName}</div>
                       <div className="text-[10px] text-gray-500 flex items-center gap-1.5 flex-wrap">
@@ -1420,126 +1514,155 @@ export default function NewSalePage() {
 
               {/* Quick Preset Buttons */}
               <div>
-                <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider block mb-1.5">
-                  Quick Weight Presets (چٹکی ریٹ)
-                </label>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {WEIGHT_PRESETS.map((preset, idx) => {
-                    const isSelected =
-                      (weightCalcUnitMode === 'gram'
-                        ? Number(weightCalcCustomGrams)
-                        : Number(weightCalcCustomGrams) * 1000) === preset.grams;
-                    const price =
-                      Math.round(
-                        ((preset.grams / 1000) *
-                          (weightCalcProduct.pricePerUnit || weightCalcProduct.sellingPrice || 0) +
-                          Number.EPSILON) *
-                          100
-                      ) / 100;
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => {
-                          setWeightCalcUnitMode('gram');
-                          setWeightCalcCustomGrams(String(preset.grams));
-                        }}
-                        className={`p-2 rounded-xl border text-center transition-all ${
-                          isSelected
-                            ? 'bg-kiryana-freshGreen text-white border-kiryana-darkGreen shadow-sm scale-102'
-                            : 'bg-kiryana-softBg border-gray-200 hover:border-emerald-300 text-gray-800'
-                        }`}
-                      >
-                        <span className="text-xs font-bold block">{preset.label}</span>
-                        <span
-                          className={`text-[10px] font-mono block ${
-                            isSelected ? 'text-white' : 'text-kiryana-darkGreen font-extrabold'
-                          }`}
-                        >
-                          Rs. {price}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                {(() => {
+                  const isVol = getUnitDimension(weightCalcProduct?.unit || '') === 'volume';
+                  const smallMode = isVol ? 'ml' : 'gram';
+                  const activePresets = isVol
+                    ? [
+                        { label: '1 Liter', grams: 1000 },
+                        { label: '500 ML', grams: 500 },
+                        { label: '250 ML', grams: 250 },
+                        { label: '750 ML', grams: 750 },
+                        { label: '100 ML', grams: 100 },
+                        { label: '2 Liter', grams: 2000 },
+                      ]
+                    : WEIGHT_PRESETS;
+                  return (
+                    <>
+                      <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider block mb-1.5">
+                        {isVol ? 'Quick Volume Presets' : 'Quick Weight Presets (چٹکی ریٹ)'}
+                      </label>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {activePresets.map((preset, idx) => {
+                          const isSelected =
+                            (weightCalcUnitMode === smallMode
+                              ? Number(weightCalcCustomGrams)
+                              : Number(weightCalcCustomGrams) * 1000) === preset.grams;
+                          const price =
+                            Math.round(
+                              ((preset.grams / 1000) *
+                                (weightCalcProduct.pricePerUnit || weightCalcProduct.sellingPrice || 0) +
+                                Number.EPSILON) *
+                                100
+                            ) / 100;
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => {
+                                setWeightCalcUnitMode(smallMode);
+                                setWeightCalcCustomGrams(String(preset.grams));
+                              }}
+                              className={`p-2 rounded-xl border text-center transition-all ${
+                                isSelected
+                                  ? 'bg-kiryana-freshGreen text-white border-kiryana-darkGreen shadow-sm scale-102'
+                                  : 'bg-kiryana-softBg border-gray-200 hover:border-emerald-300 text-gray-800'
+                              }`}
+                            >
+                              <span className="text-xs font-bold block">{preset.label}</span>
+                              <span
+                                className={`text-[10px] font-mono block ${
+                                  isSelected ? 'text-white' : 'text-kiryana-darkGreen font-extrabold'
+                                }`}
+                              >
+                                Rs. {price}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
-              {/* Custom Weight Input */}
+              {/* Custom Weight / Volume Input */}
               <div className="bg-gray-50 p-3 rounded-2xl border border-gray-200 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-gray-700">Custom Weight:</span>
-                  <div className="flex bg-gray-200 rounded-lg p-0.5 text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (weightCalcUnitMode === 'kg') {
-                          setWeightCalcCustomGrams(String((Number(weightCalcCustomGrams) || 0) * 1000));
-                        }
-                        setWeightCalcUnitMode('gram');
-                      }}
-                      className={`px-2 py-0.5 rounded-md font-bold ${
-                        weightCalcUnitMode === 'gram'
-                          ? 'bg-white text-gray-900 shadow-sm'
-                          : 'text-gray-600'
-                      }`}
-                    >
-                      Gram (گرام)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (weightCalcUnitMode === 'gram') {
-                          setWeightCalcCustomGrams(String((Number(weightCalcCustomGrams) || 0) / 1000));
-                        }
-                        setWeightCalcUnitMode('kg');
-                      }}
-                      className={`px-2 py-0.5 rounded-md font-bold ${
-                        weightCalcUnitMode === 'kg'
-                          ? 'bg-white text-gray-900 shadow-sm'
-                          : 'text-gray-600'
-                      }`}
-                    >
-                      KG (کلو)
-                    </button>
-                  </div>
-                </div>
-
-                <div className="relative">
-                  <input
-                    type="number"
-                    step="any"
-                    value={weightCalcCustomGrams}
-                    onChange={(e) => setWeightCalcCustomGrams(e.target.value)}
-                    placeholder={weightCalcUnitMode === 'gram' ? 'e.g. 750' : 'e.g. 0.75'}
-                    className="w-full px-3 py-2 text-sm font-black font-mono bg-white border border-gray-300 rounded-xl outline-none focus:border-kiryana-freshGreen"
-                    autoFocus
-                  />
-                  <span className="absolute right-3 top-2.5 text-xs text-gray-400 font-bold uppercase">
-                    {weightCalcUnitMode}
-                  </span>
-                </div>
-
-                {/* Live Formula & Price */}
                 {(() => {
+                  const isVol = getUnitDimension(weightCalcProduct?.unit || '') === 'volume';
+                  const smallLabel = isVol ? 'ML' : 'Gram (گرام)';
+                  const largeLabel = isVol ? 'Liter (لیٹر)' : 'KG (کلو)';
+                  const smallMode = isVol ? 'ml' : 'gram';
+                  const largeMode = isVol ? 'liter' : 'kg';
                   const rawVal = Number(weightCalcCustomGrams) || 0;
-                  const currentGrams = weightCalcUnitMode === 'kg' ? rawVal * 1000 : rawVal;
+                  const inputUnit = isVol
+                    ? (weightCalcUnitMode === 'liter' ? 'Liter' : 'ML')
+                    : (weightCalcUnitMode === 'kg' ? 'KG' : 'Gram');
                   const baseP = Number(
                     weightCalcProduct.pricePerUnit || weightCalcProduct.sellingPrice || 0
                   );
                   const calc = calculateLinePrice({
                     pricePerUnit: baseP,
-                    quantity: currentGrams,
-                    unit: 'Gram',
+                    quantity: rawVal,
+                    unit: inputUnit,
                     unitType: 'weight',
+                    baseUnit: weightCalcProduct?.unit || (isVol ? 'Liter' : 'KG'),
                   });
 
                   return (
-                    <div className="pt-1 border-t border-gray-200 flex items-center justify-between">
-                      <span className="text-[10px] text-gray-500 font-mono">{calc.formulaText}</span>
-                      <span className="text-base font-black font-mono text-kiryana-darkGreen">
-                        Rs. {calc.lineTotal.toFixed(2)}
-                      </span>
-                    </div>
+                    <>
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-bold text-gray-700">
+                          {isVol ? 'Custom Volume:' : 'Custom Weight:'}
+                        </span>
+                        <div className="flex bg-gray-200 rounded-lg p-0.5 text-[10px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (weightCalcUnitMode === largeMode) {
+                                setWeightCalcCustomGrams(String((Number(weightCalcCustomGrams) || 0) * 1000));
+                              }
+                              setWeightCalcUnitMode(smallMode);
+                            }}
+                            className={`px-2 py-0.5 rounded-md font-bold ${
+                              weightCalcUnitMode === smallMode
+                                ? 'bg-white text-gray-900 shadow-sm'
+                                : 'text-gray-600'
+                            }`}
+                          >
+                            {smallLabel}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (weightCalcUnitMode === smallMode) {
+                                setWeightCalcCustomGrams(String((Number(weightCalcCustomGrams) || 0) / 1000));
+                              }
+                              setWeightCalcUnitMode(largeMode);
+                            }}
+                            className={`px-2 py-0.5 rounded-md font-bold ${
+                              weightCalcUnitMode === largeMode
+                                ? 'bg-white text-gray-900 shadow-sm'
+                                : 'text-gray-600'
+                            }`}
+                          >
+                            {largeLabel}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="relative">
+                        <input
+                          type="number"
+                          step="any"
+                          value={weightCalcCustomGrams}
+                          onChange={(e) => setWeightCalcCustomGrams(e.target.value)}
+                          placeholder={weightCalcUnitMode === smallMode ? 'e.g. 500' : 'e.g. 0.5'}
+                          className="w-full px-3 py-2 text-sm font-black font-mono bg-white border border-gray-300 rounded-xl outline-none focus:border-kiryana-freshGreen"
+                          autoFocus
+                        />
+                        <span className="absolute right-3 top-2.5 text-xs text-gray-400 font-bold uppercase">
+                          {weightCalcUnitMode}
+                        </span>
+                      </div>
+
+                      <div className="pt-1 border-t border-gray-200 flex items-center justify-between">
+                        <span className="text-[10px] text-gray-500 font-mono">{calc.formulaText}</span>
+                        <span className="text-base font-black font-mono text-kiryana-darkGreen">
+                          Rs. {calc.lineTotal.toFixed(2)}
+                        </span>
+                      </div>
+                    </>
                   );
                 })()}
               </div>

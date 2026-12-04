@@ -99,10 +99,6 @@ const productSchema = new mongoose.Schema(
       default: 'General Kiryana',
       trim: true,
     },
-    productImage: {
-      type: String,
-      default: '',
-    },
     purchasePrice: {
       type: Number,
       required: true,

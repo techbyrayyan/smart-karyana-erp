@@ -23,7 +23,8 @@ export async function GET(request) {
     const category = searchParams.get('category') || '';
     const unitType = searchParams.get('unitType') || '';
 
-    const filter = { isArchived: false };
+    const filter = { isArchived: { $ne: true }, isMerged: { $ne: true } };
+    if (auth.user?.shopId) filter.shopId = auth.user.shopId;
 
     if (category && category !== 'all') {
       filter.category = category;
@@ -110,6 +111,9 @@ export async function PUT(request) {
     if (!product) {
       return NextResponse.json({ success: false, message: 'Product not found' }, { status: 404 });
     }
+    if (auth.user?.shopId && product.shopId && String(product.shopId) !== String(auth.user.shopId)) {
+      return NextResponse.json({ success: false, message: 'Forbidden: cross-shop access denied' }, { status: 403 });
+    }
 
     const previousPrice = product.pricePerUnit || product.salePrice || 0;
 
@@ -169,10 +173,12 @@ export async function POST(request) {
     const inferredUnitType = unitType || (['kg', 'gram', 'liter'].some(u => (unit || '').toLowerCase().includes(u)) ? 'weight' : 'piece');
 
     // Get atomic sequential Product ID
-    const nextId = await getNextSequenceValue('productId');
+    const shopId = auth.user?.shopId || null;
+    const nextId = await getNextSequenceValue('productId', { shopId });
 
     const product = await Product.create({
       productId: nextId,
+      shopId,
       name: name.trim(),
       nameUrdu: nameUrdu?.trim() || '',
       variant: variant?.trim() || '',
@@ -229,6 +235,9 @@ export async function DELETE(request) {
     const product = await Product.findById(id);
     if (!product) {
       return NextResponse.json({ success: false, message: 'Product not found' }, { status: 404 });
+    }
+    if (auth.user?.shopId && product.shopId && String(product.shopId) !== String(auth.user.shopId)) {
+      return NextResponse.json({ success: false, message: 'Forbidden: cross-shop access denied' }, { status: 403 });
     }
 
     product.isArchived = true;

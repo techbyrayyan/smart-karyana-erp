@@ -5,7 +5,7 @@ import Link from 'next/link';
 import MobileAppShell from '../../../components/layout/MobileAppShell';
 import { useLanguage } from '../../../context/LanguageContext';
 import { productApi, categoryApi } from '../../../lib/api';
-import { getProductImage } from '../../../lib/productImages';
+import { normalizeUnitName } from '../../../lib/unitConverter';
 import {
   Plus,
   Camera,
@@ -31,6 +31,7 @@ export default function ProductsPage() {
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [showLowStockOnly, setShowLowStockOnly] = useState(false);
+  const [stockFilter, setStockFilter] = useState('all'); // 'all' (all non-archived incl out_of_stock for admin) | 'in_stock' | 'out_of_stock'
 
   // Category creation modal
   const [showCatModal, setShowCatModal] = useState(false);
@@ -57,10 +58,14 @@ export default function ProductsPage() {
   const fetchProducts = async () => {
     try {
       setLoading(true);
-      const params = {};
+      const params = {
+        includeOutOfStock: 'true',
+      };
       if (search) params.search = search;
       if (selectedCategory && selectedCategory !== 'All') params.category = selectedCategory;
       if (showLowStockOnly) params.lowStock = 'true';
+      else if (stockFilter === 'out_of_stock') params.stockStatus = 'out_of_stock';
+      else if (stockFilter === 'in_stock') params.stockStatus = 'in_stock';
 
       const res = await productApi.getAll(params);
       if (res.success) {
@@ -82,7 +87,7 @@ export default function ProductsPage() {
       fetchProducts();
     }, 250);
     return () => clearTimeout(delayDebounce);
-  }, [search, selectedCategory, showLowStockOnly]);
+  }, [search, selectedCategory, showLowStockOnly, stockFilter]);
 
   const handleCreateCategory = async (e) => {
     if (e) e.preventDefault();
@@ -233,15 +238,33 @@ export default function ProductsPage() {
 
         {/* Low Stock Filter */}
         <button
-          onClick={() => setShowLowStockOnly(!showLowStockOnly)}
+          onClick={() => {
+            setShowLowStockOnly(!showLowStockOnly);
+            if (!showLowStockOnly) setStockFilter('all');
+          }}
           className={`px-3 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 flex-shrink-0 transition-colors ${
             showLowStockOnly
-              ? 'bg-red-600 text-white'
-              : 'bg-white border border-gray-200 text-red-600 hover:bg-red-50'
+              ? 'bg-amber-600 text-white'
+              : 'bg-white border border-gray-200 text-amber-700 hover:bg-amber-50'
           }`}
         >
           <AlertTriangle className="w-3 h-3" />
           <span>{t('lowStock')}</span>
+        </button>
+
+        {/* Out of Stock Admin Filter */}
+        <button
+          onClick={() => {
+            setShowLowStockOnly(false);
+            setStockFilter(stockFilter === 'out_of_stock' ? 'all' : 'out_of_stock');
+          }}
+          className={`px-3 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 flex-shrink-0 transition-colors ${
+            stockFilter === 'out_of_stock'
+              ? 'bg-red-600 text-white'
+              : 'bg-white border border-gray-200 text-red-600 hover:bg-red-50'
+          }`}
+        >
+          <span>Out of Stock</span>
         </button>
 
         {/* Dynamic Categories List */}
@@ -307,27 +330,15 @@ export default function ProductsPage() {
       ) : (
         <div className="space-y-2.5">
           {products.map((prod) => {
-            const isLow = prod.currentStock <= prod.minStockAlert;
-            const isOut = prod.currentStock <= 0;
+            const isOut = prod.stockStatus === 'out_of_stock' || prod.currentStock <= 0;
+            const isLow = !isOut && prod.currentStock <= prod.minStockAlert;
+            const displayUnit = normalizeUnitName(prod.unit) || prod.unit;
 
             return (
               <div
                 key={prod._id}
                 className="bg-white rounded-2xl p-3 border border-gray-100 shadow-card-soft flex items-center justify-between gap-3 hover:border-gray-200 transition-colors"
               >
-                {/* Product Image Thumbnail */}
-                <div className="w-12 h-12 rounded-xl overflow-hidden bg-kiryana-softBg flex-shrink-0 border border-gray-100 flex items-center justify-center">
-                  <img
-                    src={prod.productImage || getProductImage(prod.name)}
-                    alt={prod.name}
-                    className="w-full h-full object-cover"
-                    onError={(e) => {
-                      e.target.onerror = null;
-                      e.target.src = 'https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&w=400&q=80';
-                    }}
-                  />
-                </div>
-
                 {/* Details */}
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-1.5">
@@ -353,7 +364,7 @@ export default function ProductsPage() {
                   <div className="flex items-center gap-2 mt-1">
                     <span className="text-xs font-extrabold text-kiryana-darkGreen font-mono">
                       Rs. {prod.sellingPrice || prod.pricePerUnit || prod.salePrice || 0}
-                      <span className="text-[10px] text-gray-500 font-normal"> / {prod.unit}</span>
+                      <span className="text-[10px] text-gray-500 font-normal"> / {displayUnit}</span>
                     </span>
 
                     {prod.variations && prod.variations.length > 1 && (
@@ -368,7 +379,7 @@ export default function ProductsPage() {
                 {/* Stock Status & Actions */}
                 <div className="flex flex-col items-end gap-1.5">
                   <div
-                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap ${
                       isOut
                         ? 'bg-red-100 text-red-700'
                         : isLow
@@ -376,10 +387,20 @@ export default function ProductsPage() {
                         : 'bg-emerald-100 text-emerald-800'
                     }`}
                   >
-                    {prod.currentStock} {prod.unit}
+                    {isOut
+                      ? `Out of Stock • ختم (${prod.currentStock} ${displayUnit})`
+                      : `${prod.currentStock} ${displayUnit}`}
                   </div>
 
                   <div className="flex items-center gap-1">
+                    {isOut && (
+                      <Link
+                        href="/dashboard/purchases/manual"
+                        className="px-2 py-1 text-[10px] font-bold text-kiryana-freshGreen bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors"
+                      >
+                        + Restock
+                      </Link>
+                    )}
                     <Link
                       href={`/dashboard/products/${prod._id}?edit=true`}
                       className="p-1.5 text-gray-400 hover:text-kiryana-freshGreen hover:bg-gray-50 rounded-lg transition-colors"
@@ -413,7 +434,7 @@ export default function ProductsPage() {
             <div className="text-center space-y-1">
               <h4 className="text-sm font-bold text-gray-900">Delete Product?</h4>
               <p className="text-xs text-gray-500">
-                Kya aap <strong className="text-gray-800">"{deleteTarget.name}"</strong> ko delete karna chahte hain?
+                Kya aap <strong className="text-gray-800">&quot;{deleteTarget.name}&quot;</strong> ko delete karna chahte hain?
               </p>
             </div>
 

@@ -48,10 +48,11 @@ export async function apiRequest(endpoint, options = {}) {
         window.location.href = '/login';
       }
     }
-    throw new Error(data.message || `Request failed with status ${response.status}`);
+    const err = new Error(data.message || `Request failed with status ${response.status}`);
+    err.status = response.status;
+    err.data = data;
+    throw err;
   }
-
-  return data;
 
   return data;
 }
@@ -96,6 +97,12 @@ export const productApi = {
   delete: (id) =>
     apiRequest(`/products/${id}`, {
       method: 'DELETE',
+    }),
+  auditDuplicates: () => apiRequest('/products/reconcile'),
+  reconcileDuplicates: (data) =>
+    apiRequest('/products/reconcile', {
+      method: 'POST',
+      body: JSON.stringify(data),
     }),
 };
 

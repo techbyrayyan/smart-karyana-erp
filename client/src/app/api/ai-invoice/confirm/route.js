@@ -2,79 +2,63 @@ export const dynamic = 'force-dynamic';
 import { NextResponse } from 'next/server';
 import connectDB from '../../../../lib/db';
 import { verifyAuth } from '../../../../lib/authHelper';
-import Purchase from '../../../../models/Purchase';
-import Supplier from '../../../../models/Supplier';
-import { addPurchaseStock } from '../../../../services/stockService';
+import {
+  confirmPurchaseTransaction,
+  PurchaseValidationError,
+  TransactionUnsupportedError,
+} from '../../../../services/purchaseService';
 
 export async function POST(request) {
   try {
     const auth = await verifyAuth(request);
-    if (auth.error) return NextResponse.json({ success: false, message: auth.error }, { status: auth.status });
+    if (auth.error) {
+      return NextResponse.json({ success: false, message: auth.error }, { status: auth.status });
+    }
 
     await connectDB();
     const body = await request.json();
-    const {
-      supplierName,
-      invoiceNumber,
-      invoiceDate,
-      items,
-      subtotal,
-      discount = 0,
-      tax = 0,
-      grandTotal,
-      paymentMethod = 'cash',
-      paymentStatus = 'paid',
-      notes = '',
-    } = body;
+    const headerIdempotencyKey = request.headers.get('x-idempotency-key') || '';
 
-    if (!items || items.length === 0) {
-      return NextResponse.json({ success: false, message: 'At least one item is required' }, { status: 400 });
-    }
-
-    // Upsert supplier record
-    let supplier = null;
-    if (supplierName && supplierName.trim()) {
-      supplier = await Supplier.findOneAndUpdate(
-        { name: { $regex: new RegExp(`^${supplierName.trim()}$`, 'i') } },
-        {
-          $set: { name: supplierName.trim() },
-          $inc: { totalPurchases: grandTotal || 0 },
-        },
-        { upsert: true, new: true }
-      );
-    }
-
-    const purchase = await Purchase.create({
-      supplierName: supplierName || 'General Supplier',
-      supplier: supplier?._id,
-      invoiceNumber: invoiceNumber || `AI-${Date.now().toString().slice(-6)}`,
-      purchaseDate: invoiceDate ? new Date(invoiceDate) : new Date(),
-      items,
-      subtotal: subtotal || grandTotal || 0,
-      discount,
-      tax,
-      total: grandTotal || subtotal || 0,
-      grandTotal: grandTotal || subtotal || 0,
-      paymentMethod,
-      paymentStatus,
-      notes,
-      createdBy: auth.user.username,
+    const result = await confirmPurchaseTransaction({
+      payload: body,
+      authUser: auth.user,
       source: 'ai_scan',
+      headerIdempotencyKey,
     });
 
-    // Update stock for each item
-    await addPurchaseStock(
-      items,
-      purchase._id,
-      `AI Scanned Invoice from ${supplierName || 'General Supplier'}`
+    return NextResponse.json(
+      {
+        success: true,
+        deduplicated: result.deduplicated,
+        message: result.message,
+        purchase: result.purchase,
+        stockMovementsCount: result.stockMovementsCount,
+        transactionUsed: result.transactionUsed,
+      },
+      { status: result.status }
     );
-
-    return NextResponse.json({
-      success: true,
-      message: 'Invoice confirmed and stock updated successfully',
-      purchase,
-    }, { status: 201 });
   } catch (error) {
+    if (error instanceof PurchaseValidationError) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: error.message,
+          requiresConfirmation: error.requiresConfirmation,
+          ...error.details,
+        },
+        { status: error.statusCode }
+      );
+    }
+    if (error instanceof TransactionUnsupportedError) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: error.message,
+          code: error.code,
+        },
+        { status: error.statusCode }
+      );
+    }
     console.error('AI Invoice Confirm error:', error);
     return NextResponse.json({ success: false, message: error.message }, { status: 500 });
   }

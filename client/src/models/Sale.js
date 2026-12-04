@@ -53,6 +53,12 @@ const saleItemSchema = new mongoose.Schema(
 
 const saleSchema = new mongoose.Schema(
   {
+    shopId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ShopProfile',
+      default: null,
+      index: true,
+    },
     receiptNumber: {
       type: String,
       required: true,

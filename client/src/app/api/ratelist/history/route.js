@@ -17,7 +17,8 @@ export async function GET(request) {
 
     await connectDB();
 
-    const history = await RateListUpload.find()
+    const filter = auth.user?.shopId ? { shopId: auth.user.shopId } : {};
+    const history = await RateListUpload.find(filter)
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();

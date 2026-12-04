@@ -77,7 +77,6 @@ const productSchema = new mongoose.Schema(
       type: Number,
       unique: true,
       sparse: true,
-      index: true,
     },
     name: {
       type: String,
@@ -94,14 +93,26 @@ const productSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    brand: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    packSize: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    aliases: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
     category: {
       type: String,
       default: 'General Kiryana',
       trim: true,
-    },
-    productImage: {
-      type: String,
-      default: '',
     },
     purchasePrice: {
       type: Number,
@@ -139,6 +150,12 @@ const productSchema = new mongoose.Schema(
     },
     variations: [variationSchema],
     priceHistory: [priceHistorySchema],
+    stockStatus: {
+      type: String,
+      enum: ['in_stock', 'low_stock', 'out_of_stock', 'archived'],
+      default: 'in_stock',
+      index: true,
+    },
     lastRateListUpdate: {
       type: Date,
       default: null,
@@ -147,17 +164,41 @@ const productSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    isMerged: {
+      type: Boolean,
+      default: false,
+    },
+    mergedInto: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Product',
+      default: null,
+    },
+    shopId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ShopProfile',
+      default: null,
+      index: true,
+    },
   },
   { timestamps: true }
 );
 
-productSchema.index({ name: 'text', nameUrdu: 'text', category: 'text', variant: 'text' });
-productSchema.index({ currentStock: 1, minStockAlert: 1 });
-productSchema.index({ isArchived: 1 });
-productSchema.index({ productId: 1 });
+export function computeStockStatus({ currentStock = 0, minStockAlert = 5, isArchived = false, isMerged = false } = {}) {
+  if (isArchived || isMerged) return 'archived';
+  const stock = Number(currentStock) || 0;
+  const minAlert = Number(minStockAlert);
+  const threshold = Number.isFinite(minAlert) ? minAlert : 5;
+  if (stock <= 0) return 'out_of_stock';
+  if (stock <= threshold) return 'low_stock';
+  return 'in_stock';
+}
 
-// Ensure sellingPrice, pricePerUnit, and salePrice are always synchronized
-productSchema.pre('save', function (next) {
+productSchema.index({ name: 'text', nameUrdu: 'text', category: 'text', variant: 'text', brand: 'text' });
+productSchema.index({ currentStock: 1, minStockAlert: 1 });
+productSchema.index({ isArchived: 1, isMerged: 1, stockStatus: 1 });
+
+// Ensure sellingPrice, pricePerUnit, variations, and stockStatus are always synchronized
+productSchema.pre('save', async function () {
   const p = this.sellingPrice || this.pricePerUnit || this.salePrice || 0;
   if (!this.sellingPrice && p > 0) this.sellingPrice = p;
   if (!this.pricePerUnit && p > 0) this.pricePerUnit = p;
@@ -176,7 +217,13 @@ productSchema.pre('save', function (next) {
   } else if (p > 0 && (!this.variations[0].price || this.variations[0].price === 0)) {
     this.variations[0].price = p;
   }
-  next();
+
+  this.stockStatus = computeStockStatus({
+    currentStock: this.currentStock,
+    minStockAlert: this.minStockAlert,
+    isArchived: this.isArchived,
+    isMerged: this.isMerged,
+  });
 });
 
 const Product = mongoose.models.Product || mongoose.model('Product', productSchema);

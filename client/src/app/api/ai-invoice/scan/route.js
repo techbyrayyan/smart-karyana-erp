@@ -3,8 +3,8 @@ import { NextResponse } from 'next/server';
 import connectDB from '../../../../lib/db';
 import { verifyAuth } from '../../../../lib/authHelper';
 import { parseInvoiceImages } from '../../../../services/aiOcrService';
+import { validateFileMagicBytes } from '../../../../lib/imagePreprocess';
 
-// Next.js App Router: use route segment config for body size
 export const maxDuration = 60; // 60s timeout for AI processing
 
 export async function POST(request) {
@@ -16,9 +16,14 @@ export async function POST(request) {
 
     const formData = await request.formData();
     const files = formData.getAll('invoiceImages');
+    const mode = formData.get('mode') === 'sale_parchi' ? 'sale_parchi' : 'purchase';
 
     if (!files || files.length === 0) {
       return NextResponse.json({ success: false, message: 'No invoice image provided' }, { status: 400 });
+    }
+
+    if (files.length > 5) {
+      return NextResponse.json({ success: false, message: 'Maximum 5 invoice pages allowed per scan.' }, { status: 400 });
     }
 
     const imageFiles = [];
@@ -26,15 +31,24 @@ export async function POST(request) {
       if (!file || typeof file === 'string') continue;
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
-      const mimeType = file.type || 'image/jpeg';
-      imageFiles.push({ buffer, mimeType });
+      const check = validateFileMagicBytes(buffer, file.type || '');
+      if (!check.valid) {
+        return NextResponse.json({ success: false, message: check.error }, { status: 400 });
+      }
+      imageFiles.push({
+        buffer,
+        mimeType: check.detectedMime || file.type || 'image/jpeg',
+      });
     }
 
     if (imageFiles.length === 0) {
-      return NextResponse.json({ success: false, message: 'No valid image files found' }, { status: 400 });
+      return NextResponse.json({ success: false, message: 'No valid image or PDF files found' }, { status: 400 });
     }
 
-    const result = await parseInvoiceImages(imageFiles);
+    const result = await parseInvoiceImages(imageFiles, {
+      mode,
+      shopId: auth.user?.shopId || null,
+    });
 
     return NextResponse.json({ success: true, data: result, invoice: result });
   } catch (error) {

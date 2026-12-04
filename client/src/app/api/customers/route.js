@@ -17,6 +17,7 @@ export async function GET(request) {
     const hasBalance = searchParams.get('hasBalance');
 
     const query = { isArchived: false };
+    if (auth.user?.shopId) query.shopId = auth.user.shopId;
 
     if (search && search.trim()) {
       const regex = new RegExp(search.trim(), 'i');
@@ -47,6 +48,7 @@ export async function POST(request) {
     const { name, phone, address, initialBalance = 0, notes } = body;
 
     const customer = await Customer.create({
+      shopId: auth.user?.shopId || null,
       name: name.trim(),
       phone: (phone || '').trim(),
       address: (address || '').trim(),

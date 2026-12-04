@@ -2,6 +2,12 @@ import mongoose from 'mongoose';
 
 const customerSchema = new mongoose.Schema(
   {
+    shopId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ShopProfile',
+      default: null,
+      index: true,
+    },
     name: {
       type: String,
       required: true,

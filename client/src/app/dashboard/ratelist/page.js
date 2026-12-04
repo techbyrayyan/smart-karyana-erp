@@ -1375,7 +1375,7 @@ export default function RateListManagementPage() {
             <div className="text-center space-y-1">
               <h4 className="text-sm font-bold text-gray-900">Delete Product from Rate List?</h4>
               <p className="text-xs text-gray-500">
-                Kya aap <strong className="text-gray-800">"{deleteTarget.name}"</strong>{' '}
+                Kya aap <strong className="text-gray-800">&quot;{deleteTarget.name}&quot;</strong>{' '}
                 {deleteTarget.productId ? `(ID #${deleteTarget.productId})` : ''} ko Rate List se delete karna chahte hain?
               </p>
             </div>

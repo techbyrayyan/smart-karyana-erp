@@ -21,6 +21,9 @@ export async function POST(request, { params }) {
     if (!customer) {
       return NextResponse.json({ success: false, message: 'Customer not found' }, { status: 404 });
     }
+    if (auth.user?.shopId && customer.shopId && String(customer.shopId) !== String(auth.user.shopId)) {
+      return NextResponse.json({ success: false, message: 'Forbidden: cross-shop access denied' }, { status: 403 });
+    }
 
     // Deduct from outstanding balance
     const previousBalance = customer.balance || 0;

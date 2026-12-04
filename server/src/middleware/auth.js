@@ -12,7 +12,10 @@ const authMiddleware = async (req, res, next) => {
     }
 
     const token = authHeader.split(' ')[1];
-    const secret = process.env.JWT_SECRET || 'kiryana_smart_khata_secure_jwt_secret_2026_x9281';
+    const secret = process.env.JWT_SECRET;
+    if (!secret) {
+      return res.status(500).json({ success: false, message: 'Server configuration error: JWT_SECRET missing' });
+    }
 
     const decoded = jwt.verify(token, secret);
     const user = await User.findById(decoded.userId).select('-password');

@@ -18,7 +18,10 @@ export async function GET(request) {
     const endDate = searchParams.get('endDate');
     const supplierName = searchParams.get('supplier');
 
-    const filter = {};
+    const filter = { status: { $ne: 'cancelled' } };
+    if (auth.user?.shopId) {
+      filter.shopId = auth.user.shopId;
+    }
     if (startDate || endDate) {
       filter.purchaseDate = {};
       if (startDate) filter.purchaseDate.$gte = new Date(startDate);

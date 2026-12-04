@@ -4,7 +4,10 @@ const ShopProfile = require('../models/ShopProfile');
 const AuditLog = require('../models/AuditLog');
 
 const signToken = (userId) => {
-  const secret = process.env.JWT_SECRET || 'kiryana_smart_khata_secure_jwt_secret_2026_x9281';
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new Error('Server configuration error: JWT_SECRET missing');
+  }
   return jwt.sign({ userId }, secret, { expiresIn: '30d' });
 };
 

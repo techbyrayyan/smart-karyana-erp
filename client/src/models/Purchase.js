@@ -11,6 +11,11 @@ const purchaseItemSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    productNameUrdu: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     quantity: {
       type: Number,
       required: true,
@@ -20,6 +25,24 @@ const purchaseItemSchema = new mongoose.Schema(
       type: String,
       required: true,
       default: 'KG',
+    },
+    originalQuantity: {
+      type: Number,
+      min: 0,
+    },
+    originalUnit: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    baseQuantity: {
+      type: Number,
+      min: 0,
+    },
+    baseUnit: {
+      type: String,
+      trim: true,
+      default: '',
     },
     unitPrice: {
       type: Number,
@@ -35,6 +58,14 @@ const purchaseItemSchema = new mongoose.Schema(
       type: Number,
       default: 1, // Conversion to base unit
     },
+    conversionFactor: {
+      type: Number,
+      default: 1,
+    },
+    conversionSource: {
+      type: String,
+      default: 'exact_unit',
+    },
     isNewProduct: {
       type: Boolean,
       default: false,
@@ -45,6 +76,12 @@ const purchaseItemSchema = new mongoose.Schema(
 
 const purchaseSchema = new mongoose.Schema(
   {
+    shopId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ShopProfile',
+      default: null,
+      index: true,
+    },
     supplierName: {
       type: String,
       default: 'General Supplier / Mandi',
@@ -58,6 +95,10 @@ const purchaseSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: '',
+    },
+    idempotencyKey: {
+      type: String,
+      trim: true,
     },
     purchaseDate: {
       type: Date,
@@ -128,6 +169,7 @@ const purchaseSchema = new mongoose.Schema(
 
 purchaseSchema.index({ purchaseDate: -1 });
 purchaseSchema.index({ invoiceNumber: 1 });
+purchaseSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
 
 const Purchase = mongoose.models.Purchase || mongoose.model('Purchase', purchaseSchema);
 export default Purchase;

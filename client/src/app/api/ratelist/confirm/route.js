@@ -2,9 +2,11 @@ export const dynamic = 'force-dynamic';
 import { NextResponse } from 'next/server';
 import connectDB from '../../../../lib/db';
 import { verifyAuth } from '../../../../lib/authHelper';
-import Product from '../../../../models/Product';
+import Product, { computeStockStatus } from '../../../../models/Product';
 import Counter, { getNextSequenceValue } from '../../../../models/Counter';
 import RateListUpload from '../../../../models/RateListUpload';
+import { matchProductToCatalog, extractBrand, extractPackSize } from '../../../../lib/productMatcher';
+import { normalizeUnitName, inferUnitType } from '../../../../lib/unitConverter';
 
 /**
  * POST /api/ratelist/confirm
@@ -33,7 +35,13 @@ export async function POST(request) {
       );
     }
 
-    const uploadNumber = await getNextSequenceValue('rateListUpload');
+    const shopId = auth.user?.shopId || null;
+    const uploadNumber = await getNextSequenceValue('rateListUpload', { shopId });
+
+    // Load active catalog for duplicate prevention during Rate List commits
+    const catalogFilter = { isArchived: { $ne: true }, isMerged: { $ne: true } };
+    if (shopId) catalogFilter.shopId = shopId;
+    const activeCatalog = await Product.find(catalogFilter).lean();
 
     let updatedCount = 0;
     let newCount = 0;
@@ -48,26 +56,46 @@ export async function POST(request) {
       const cleanVariant = (item.variant || '').trim();
       const rawPrice = Number(item.price) || 0;
       const cleanPrice = Math.round((rawPrice + Number.EPSILON) * 100) / 100;
-      const unitType = item.unitType === 'weight' ? 'weight' : 'piece';
-      const unit = item.unit || (unitType === 'weight' ? '1 KG' : '1 Piece');
+      const rawUnit = (item.unit || '').trim();
+      const unit = normalizeUnitName(rawUnit) || rawUnit || (item.unitType === 'weight' ? 'KG' : 'Piece');
+      const unitType = item.unitType === 'weight' ? 'weight' : inferUnitType(unit, 'piece');
       const category = item.category || 'General Kiryana';
 
       if (!cleanName && !cleanUrdu) {
         continue; // Skip invalid empty rows
       }
 
-      // Check if existing product
+      // Check if existing product via explicit ID, display ID, OR canonical catalog matcher (prevents Rate List duplicates)
       let existingProd = null;
       if (item.matchedProductId) {
         existingProd = await Product.findById(item.matchedProductId);
       } else if (item.isExisting && item.matchedDisplayId) {
-        existingProd = await Product.findOne({ productId: item.matchedDisplayId });
+        const q = { productId: item.matchedDisplayId };
+        if (shopId) q.shopId = shopId;
+        existingProd = await Product.findOne(q);
+      } else if (item.forceCreateNew !== true) {
+        const matchRes = matchProductToCatalog(
+          {
+            productName: cleanName || cleanUrdu,
+            productNameUrdu: cleanUrdu,
+            variant: cleanVariant,
+            brand: item.brand || '',
+            packSize: item.packSize || '',
+          },
+          activeCatalog
+        );
+        if (matchRes.status === 'matched' && matchRes.product) {
+          existingProd = await Product.findById(matchRes.product._id);
+        }
       }
 
       if (existingProd) {
+        if (shopId && existingProd.shopId && String(existingProd.shopId) !== String(shopId)) {
+          continue;
+        }
         // Ensure existing product has a permanent productId if it was created before counter system
         if (!existingProd.productId) {
-          existingProd.productId = await getNextSequenceValue('productId');
+          existingProd.productId = await getNextSequenceValue('productId', { shopId });
         }
 
         const oldPrice = existingProd.pricePerUnit || existingProd.salePrice || 0;
@@ -144,13 +172,17 @@ export async function POST(request) {
         }
       } else {
         // New Product: assign next atomic sequential Product ID
-        const nextId = await getNextSequenceValue('productId');
+        const nextId = await getNextSequenceValue('productId', { shopId });
+        const finalName = cleanName || cleanUrdu;
 
         const newProd = await Product.create({
           productId: nextId,
-          name: cleanName || cleanUrdu,
+          shopId,
+          name: finalName,
           nameUrdu: cleanUrdu,
+          brand: (item.brand || extractBrand(`${finalName} ${cleanVariant}`)).trim(),
           variant: cleanVariant,
+          packSize: (item.packSize || extractPackSize(`${finalName} ${cleanVariant}`)).trim(),
           unit,
           unitType,
           sellingPrice: cleanPrice,
@@ -158,6 +190,7 @@ export async function POST(request) {
           pricePerUnit: cleanPrice,
           purchasePrice: 0,
           currentStock: 0,
+          stockStatus: computeStockStatus({ currentStock: 0, minStockAlert: 5 }),
           category,
           minStockAlert: 5,
           lastRateListUpdate: now,
@@ -182,6 +215,7 @@ export async function POST(request) {
           ],
         });
 
+        activeCatalog.push(newProd.toObject());
         newCount++;
 
         itemSnapshots.push({
@@ -204,6 +238,7 @@ export async function POST(request) {
     // Save audit record
     await RateListUpload.create({
       uploadNumber,
+      shopId,
       uploadedBy: auth.user?._id || null,
       source: source || 'ai_scan',
       title: title || `Rate List Update #${uploadNumber}`,

@@ -48,7 +48,9 @@ export async function POST(request) {
       );
     }
 
-    const scanResult = await parseRateListImages(imageFiles);
+    const scanResult = await parseRateListImages(imageFiles, {
+      shopId: auth.user?.shopId || null,
+    });
 
     return NextResponse.json({
       success: true,

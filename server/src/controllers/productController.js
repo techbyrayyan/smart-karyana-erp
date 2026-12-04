@@ -75,7 +75,6 @@ exports.createProduct = async (req, res) => {
       unit,
       minStockAlert,
       variations,
-      productImage,
     } = req.body;
 
     if (!name || purchasePrice === undefined || sellingPrice === undefined) {
@@ -109,7 +108,6 @@ exports.createProduct = async (req, res) => {
       unit: (unit || 'KG').trim(),
       minStockAlert: Number(minStockAlert) || 5,
       variations: processedVariations,
-      productImage: productImage || '',
     });
 
     if (Number(currentStock) > 0) {
@@ -161,7 +159,6 @@ exports.updateProduct = async (req, res) => {
       unit,
       minStockAlert,
       variations,
-      productImage,
     } = req.body;
 
     // Track stock change if currentStock was manually adjusted
@@ -188,7 +185,6 @@ exports.updateProduct = async (req, res) => {
     if (unit !== undefined) product.unit = unit;
     if (minStockAlert !== undefined) product.minStockAlert = Number(minStockAlert);
     if (variations !== undefined) product.variations = variations;
-    if (productImage !== undefined) product.productImage = productImage;
 
     await product.save();
 

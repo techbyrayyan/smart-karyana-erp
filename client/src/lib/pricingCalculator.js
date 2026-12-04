@@ -1,6 +1,14 @@
+import {
+  normalizeUnitName,
+  inferUnitType,
+  getUnitDimension,
+  resolveUnitConversion,
+  roundAmount,
+} from './unitConverter.js';
+
 /**
  * Kiryana & Grocery Pricing Calculator
- * Handles accurate weight conversions, kiryana presets, and piece-based calculations.
+ * Handles accurate weight conversions, volume conversions (Liter/ML), kiryana presets, and piece-based calculations.
  */
 
 // Kiryana standard weight presets in grams
@@ -18,7 +26,7 @@ export const WEIGHT_PRESETS = [
 ];
 
 /**
- * Determine if a product is weight-based or piece-based.
+ * Determine if a product is weight-based (including liquid volume) or piece-based.
  * @param {Object} product
  * @returns {'weight' | 'piece'}
  */
@@ -27,80 +35,146 @@ export function getProductUnitType(product) {
   if (product.unitType === 'weight' || product.unitType === 'piece') {
     return product.unitType;
   }
-  const unit = (product.unit || product.sellingUnit || '').toLowerCase().trim();
-  const weightUnits = ['kg', 'kilo', 'kilogram', 'gram', 'grams', 'gm', 'g', 'liter', 'litre', 'l', 'ml'];
-  if (weightUnits.includes(unit)) {
-    return 'weight';
-  }
-  return 'piece';
+  const unit = product.unit || product.sellingUnit || '';
+  return inferUnitType(unit, 'piece');
 }
 
 /**
- * Convert quantity and unit to total grams.
- * @param {number} quantity
- * @param {string} unit - 'KG', 'Gram', 'gm', 'g', 'kg'
- * @returns {number} grams
+ * Convert mass quantity and unit to total grams.
+ * Does NOT convert volume units (Liter/ML) into grams.
  */
 export function convertToGrams(quantity, unit = 'KG') {
   const q = Number(quantity) || 0;
-  const u = (unit || '').toLowerCase().trim();
-  if (u === 'gram' || u === 'grams' || u === 'gm' || u === 'g') {
-    return q;
-  }
-  // Default is KG
+  const norm = normalizeUnitName(unit);
+  if (norm === 'Gram') return q;
+  if (norm === 'MG') return q * 0.001;
+  if (norm === 'Pao') return q * 250;
+  if (norm === 'Half KG') return q * 500;
+  if (norm === 'Maund') return q * 40000;
+  if (norm === 'KG') return q * 1000;
   return q * 1000;
 }
 
 /**
- * Calculate line item price based on unit type, quantity, and rate list price.
- * 
- * Weight Formula: Price = (Quantity in Grams / 1000) * PricePerKG
- * Piece Formula: Price = Quantity * PricePerPiece
- * 
- * @param {Object} params
- * @param {number} params.pricePerUnit - Price per KG (for weight) or per piece (for piece)
- * @param {number} params.quantity - Quantity amount
- * @param {string} params.unit - Unit string (e.g. 'KG', 'Gram', 'Piece', etc.)
- * @param {'weight'|'piece'} [params.unitType] - Unit classification
- * @returns {Object} { lineTotal, unitPrice, unitType, grams, formulaText, displayQuantity }
+ * Convert volume quantity and unit to total milliliters (ML).
+ * 500 ML -> 500, 1 Liter -> 1000.
  */
-export function calculateLinePrice({ pricePerUnit = 0, quantity = 1, unit = 'KG', unitType = null }) {
+export function convertToMilliliters(quantity, unit = 'Liter') {
+  const q = Number(quantity) || 0;
+  const norm = normalizeUnitName(unit);
+  if (norm === 'ML') return q;
+  return q * 1000;
+}
+
+/**
+ * Calculate line item price based on unit dimension (mass, volume, or piece), quantity, and rate list price.
+ *
+ * Mass Formula: Price = (Quantity in Grams / 1000) * PricePerKG (or scaled to baseUnit if Gram)
+ * Volume Formula: Price = (Quantity in ML / 1000) * PricePerLiter (or scaled to baseUnit if ML)
+ * Piece Formula: Price = Quantity * PricePerPiece (with Dozen->Piece support when baseUnit differs)
+ */
+export function calculateLinePrice({
+  pricePerUnit = 0,
+  quantity = 1,
+  unit = 'KG',
+  unitType = null,
+  baseUnit = null,
+}) {
   const basePrice = Number(pricePerUnit) || 0;
   const qty = Number(quantity) || 0;
-  const inferredUnitType = unitType || (['kg', 'gram', 'gm', 'g'].includes((unit || '').toLowerCase()) ? 'weight' : 'piece');
+  const normUnit = normalizeUnitName(unit) || unit || 'Piece';
+  const dim = getUnitDimension(normUnit);
 
-  if (inferredUnitType === 'weight') {
-    const grams = convertToGrams(qty, unit);
-    const lineTotalRaw = (grams / 1000) * basePrice;
-    const lineTotal = Math.round((lineTotalRaw + Number.EPSILON) * 100) / 100;
-    const kgQty = grams / 1000;
+  // Volume calculation (strictly separate from weight/grams!)
+  if (dim === 'volume' || (baseUnit && getUnitDimension(baseUnit) === 'volume')) {
+    const targetBase = normalizeUnitName(baseUnit) || 'Liter';
+    const ml = convertToMilliliters(qty, normUnit);
+    const conv = resolveUnitConversion({
+      quantity: qty,
+      invoiceUnit: normUnit,
+      targetBaseUnit: targetBase,
+    });
+    const baseEquivalent = conv.ok ? conv.baseQuantity : ml / 1000;
+    const lineTotal = roundAmount(baseEquivalent * basePrice, 2);
 
     return {
       lineTotal,
       unitPrice: basePrice,
       unitType: 'weight',
-      grams,
-      kgEquivalent: kgQty,
-      displayQuantity: grams >= 1000 && grams % 1000 === 0 ? `${grams / 1000} KG` : `${grams} Gram`,
-      displayUnit: 'KG',
-      formulaText: `${grams}g / 1000 × Rs. ${basePrice} = Rs. ${lineTotal}`,
+      dimension: 'volume',
+      grams: null,
+      ml,
+      kgEquivalent: null,
+      literEquivalent: ml / 1000,
+      baseEquivalent,
+      displayQuantity: ml >= 1000 && ml % 1000 === 0 ? `${ml / 1000} Liter` : `${ml} ML`,
+      displayUnit: targetBase,
+      formulaText:
+        targetBase === 'ML'
+          ? `${ml} ML × Rs. ${basePrice} = Rs. ${lineTotal}`
+          : `${ml} ML / 1000 × Rs. ${basePrice} = Rs. ${lineTotal}`,
     };
   }
 
-  // Piece-based (Piece, Packet, Box, Dozen, Bottle, etc.)
-  // Strictly no division by 1000!
-  const lineTotalRaw = qty * basePrice;
-  const lineTotal = Math.round((lineTotalRaw + Number.EPSILON) * 100) / 100;
+  // Mass calculation
+  const effectiveUnitType = unitType || (dim === 'mass' ? 'weight' : 'piece');
+  if (effectiveUnitType === 'weight' || dim === 'mass') {
+    const targetBase = normalizeUnitName(baseUnit) || 'KG';
+    const grams = convertToGrams(qty, normUnit);
+    const conv = resolveUnitConversion({
+      quantity: qty,
+      invoiceUnit: normUnit,
+      targetBaseUnit: targetBase,
+    });
+    const baseEquivalent = conv.ok ? conv.baseQuantity : grams / 1000;
+    const lineTotal = roundAmount(baseEquivalent * basePrice, 2);
+
+    return {
+      lineTotal,
+      unitPrice: basePrice,
+      unitType: 'weight',
+      dimension: 'mass',
+      grams,
+      ml: null,
+      kgEquivalent: grams / 1000,
+      literEquivalent: null,
+      baseEquivalent,
+      displayQuantity: grams >= 1000 && grams % 1000 === 0 ? `${grams / 1000} KG` : `${grams} Gram`,
+      displayUnit: targetBase,
+      formulaText:
+        targetBase === 'Gram'
+          ? `${grams}g × Rs. ${basePrice} = Rs. ${lineTotal}`
+          : `${grams}g / 1000 × Rs. ${basePrice} = Rs. ${lineTotal}`,
+    };
+  }
+
+  // Piece-based (Piece, Packet, Box, Dozen, etc.) — handle Dozen <-> Piece if baseUnit is known
+  let effectiveQty = qty;
+  if (baseUnit) {
+    const conv = resolveUnitConversion({
+      quantity: qty,
+      invoiceUnit: normUnit,
+      targetBaseUnit: normalizeUnitName(baseUnit) || baseUnit,
+    });
+    if (conv.ok) {
+      effectiveQty = conv.baseQuantity;
+    }
+  }
+  const lineTotal = roundAmount(effectiveQty * basePrice, 2);
 
   return {
     lineTotal,
     unitPrice: basePrice,
     unitType: 'piece',
+    dimension: 'count',
     grams: null,
+    ml: null,
     kgEquivalent: null,
-    displayQuantity: `${qty} ${unit || 'Piece'}`,
-    displayUnit: unit || 'Piece',
-    formulaText: `${qty} × Rs. ${basePrice} = Rs. ${lineTotal}`,
+    literEquivalent: null,
+    baseEquivalent: effectiveQty,
+    displayQuantity: `${qty} ${normUnit || 'Piece'}`,
+    displayUnit: baseUnit || normUnit || 'Piece',
+    formulaText: `${effectiveQty} × Rs. ${basePrice} = Rs. ${lineTotal}`,
   };
 }
 

@@ -5,7 +5,6 @@ import { verifyAuth } from '../../../../lib/authHelper';
 import Sale from '../../../../models/Sale';
 import Purchase from '../../../../models/Purchase';
 import Expense from '../../../../models/Expense';
-import Product from '../../../../models/Product';
 
 export async function GET(request) {
   try {
@@ -14,7 +13,7 @@ export async function GET(request) {
 
     await connectDB();
     const { searchParams } = new URL(request.url);
-    const period = searchParams.get('period') || 'month'; // today | week | month | custom
+    const period = searchParams.get('period') || 'month'; // today | yesterday | week | month | custom
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
 
@@ -24,6 +23,9 @@ export async function GET(request) {
     if (period === 'today') {
       start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
       end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    } else if (period === 'yesterday') {
+      start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 0, 0, 0);
+      end = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 23, 59, 59, 999);
     } else if (period === 'week') {
       const dayOfWeek = now.getDay();
       start = new Date(now);
@@ -35,36 +37,77 @@ export async function GET(request) {
       start = new Date(startDate);
       end = new Date(endDate + 'T23:59:59.999Z');
     } else {
-      // Default: current month
       start = new Date(now.getFullYear(), now.getMonth(), 1);
       end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
     }
 
-    const [salesData, purchasesData, expensesData, dailySales] = await Promise.all([
+    const shopScope = auth.user?.shopId ? { shopId: auth.user.shopId } : {};
+
+    const saleMatch = {
+      ...shopScope,
+      saleDate: { $gte: start, $lte: end },
+      status: { $nin: ['void', 'voided'] },
+    };
+    const purchaseMatch = {
+      ...shopScope,
+      purchaseDate: { $gte: start, $lte: end },
+      status: { $ne: 'cancelled' },
+    };
+    const expenseMatch = {
+      ...shopScope,
+      date: { $gte: start, $lte: end },
+    };
+
+    const [salesData, cogsData, purchasesData, expensesData, dailySales, bestSellingProducts] = await Promise.all([
       Sale.aggregate([
-        { $match: { saleDate: { $gte: start, $lte: end }, status: { $ne: 'void' } } },
+        { $match: saleMatch },
         {
           $group: {
             _id: null,
             totalRevenue: { $sum: '$grandTotal' },
-            totalCOGS: { $sum: '$totalCost' },
             count: { $sum: 1 },
             cashSales: { $sum: { $cond: [{ $eq: ['$paymentMethod', 'cash'] }, '$grandTotal', 0] } },
-            udhaarSales: { $sum: { $cond: [{ $eq: ['$paymentMethod', 'udhaar'] }, '$grandTotal', 0] } },
+            udhaarSales: {
+              $sum: {
+                $cond: [{ $in: ['$paymentMethod', ['udhaar', 'credit_khata']] }, '$grandTotal', 0],
+              },
+            },
+          },
+        },
+      ]),
+      Sale.aggregate([
+        { $match: saleMatch },
+        { $unwind: '$items' },
+        {
+          $group: {
+            _id: null,
+            totalCOGS: {
+              $sum: {
+                $multiply: [
+                  { $ifNull: ['$items.costPrice', 0] },
+                  { $ifNull: ['$items.quantity', 0] },
+                ],
+              },
+            },
           },
         },
       ]),
       Purchase.aggregate([
-        { $match: { purchaseDate: { $gte: start, $lte: end } } },
-        { $group: { _id: null, total: { $sum: '$grandTotal' }, count: { $sum: 1 } } },
+        { $match: purchaseMatch },
+        {
+          $group: {
+            _id: null,
+            total: { $sum: { $ifNull: ['$total', '$grandTotal'] } },
+            count: { $sum: 1 },
+          },
+        },
       ]),
       Expense.aggregate([
-        { $match: { expenseDate: { $gte: start, $lte: end } } },
+        { $match: expenseMatch },
         { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } },
       ]),
-      // Daily sales breakdown for chart
       Sale.aggregate([
-        { $match: { saleDate: { $gte: start, $lte: end }, status: { $ne: 'void' } } },
+        { $match: saleMatch },
         {
           $group: {
             _id: { $dateToString: { format: '%Y-%m-%d', date: '$saleDate' } },
@@ -74,27 +117,57 @@ export async function GET(request) {
         },
         { $sort: { _id: 1 } },
       ]),
+      Sale.aggregate([
+        { $match: saleMatch },
+        { $unwind: '$items' },
+        {
+          $group: {
+            _id: '$items.productName',
+            name: { $first: '$items.productName' },
+            unit: { $first: '$items.unit' },
+            quantity: { $sum: '$items.quantity' },
+            revenue: { $sum: '$items.lineTotal' },
+          },
+        },
+        { $sort: { revenue: -1 } },
+        { $limit: 10 },
+      ]),
     ]);
 
     const totalRevenue = salesData[0]?.totalRevenue || 0;
-    const totalCOGS = salesData[0]?.totalCOGS || (totalRevenue * 0.82); // fallback estimate
+    const salesCount = salesData[0]?.count || 0;
+    const rawCogs = cogsData[0]?.totalCOGS || 0;
+    const totalCOGS = rawCogs > 0 ? Math.round(rawCogs * 100) / 100 : Math.round(totalRevenue * 0.82 * 100) / 100;
+    const totalPurchases = purchasesData[0]?.total || 0;
+    const purchasesCount = purchasesData[0]?.count || 0;
     const totalExpenses = expensesData[0]?.total || 0;
-    const grossProfit = totalRevenue - totalCOGS;
-    const netProfit = grossProfit - totalExpenses;
+    const grossProfit = Math.round((totalRevenue - totalCOGS) * 100) / 100;
+    const netProfit = Math.round((grossProfit - totalExpenses) * 100) / 100;
 
     return NextResponse.json({
       success: true,
+      summary: {
+        totalSales: totalRevenue,
+        salesCount,
+        costOfGoodsSold: totalCOGS,
+        grossProfit,
+        totalPurchases,
+        purchasesCount,
+        totalExpenses,
+        netProfit,
+      },
+      bestSellingProducts,
       report: {
         period: { start, end, label: period },
         sales: {
           totalRevenue,
-          count: salesData[0]?.count || 0,
+          count: salesCount,
           cashSales: salesData[0]?.cashSales || 0,
           udhaarSales: salesData[0]?.udhaarSales || 0,
         },
         purchases: {
-          total: purchasesData[0]?.total || 0,
-          count: purchasesData[0]?.count || 0,
+          total: totalPurchases,
+          count: purchasesCount,
         },
         expenses: {
           total: totalExpenses,

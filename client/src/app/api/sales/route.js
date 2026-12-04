@@ -4,29 +4,9 @@ import { NextResponse } from 'next/server';
 import connectDB from '../../../lib/db';
 import { verifyAuth } from '../../../lib/authHelper';
 import Sale from '../../../models/Sale';
-import Customer from '../../../models/Customer';
-import Product from '../../../models/Product';
-import { deductSaleStock } from '../../../services/stockService';
-
-const generateReceiptNumber = async () => {
-  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const prefix = `SK-${dateStr}`;
-
-  const lastSale = await Sale.findOne({
-    receiptNumber: new RegExp(`^${prefix}`),
-  }).sort({ receiptNumber: -1 });
-
-  let sequence = 1;
-  if (lastSale && lastSale.receiptNumber) {
-    const parts = lastSale.receiptNumber.split('-');
-    const lastSeq = parseInt(parts[2], 10);
-    if (!isNaN(lastSeq)) {
-      sequence = lastSeq + 1;
-    }
-  }
-
-  return `${prefix}-${String(sequence).padStart(4, '0')}`;
-};
+import { createSaleTransaction } from '../../../services/saleService';
+import { PurchaseValidationError, escapeRegex } from '../../../services/stockService';
+import { TransactionUnsupportedError } from '../../../lib/dbTransaction';
 
 export async function GET(request) {
   try {
@@ -41,9 +21,12 @@ export async function GET(request) {
     const search = searchParams.get('search');
 
     const query = { status: { $ne: 'voided' } };
+    if (auth.user?.shopId) {
+      query.shopId = auth.user.shopId;
+    }
 
     if (search && search.trim()) {
-      const regex = new RegExp(search.trim(), 'i');
+      const regex = new RegExp(escapeRegex(search.trim()), 'i');
       query.$or = [{ receiptNumber: regex }, { customerName: regex }, { customerPhone: regex }];
     }
 
@@ -90,106 +73,16 @@ export async function POST(request) {
 
     await connectDB();
     const body = await request.json();
-    const { customerId, customerName, customerPhone, isWalkIn, items, discount = 0, paidAmount, paymentMethod = 'cash', notes = '' } = body;
-
-    const processedItems = [];
-    let subtotal = 0;
-
-    for (const item of items) {
-      const prodId = item.product?._id || item.product;
-      let product = null;
-      if (prodId && mongoose.Types.ObjectId.isValid(String(prodId))) {
-        product = await Product.findById(prodId);
-      }
-      if (!product && item.productId) {
-        product = await Product.findOne({ productId: item.productId });
-      }
-      if (!product && item.productName) {
-        product = await Product.findOne({
-          name: { $regex: new RegExp(`^${item.productName.trim().replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i') },
-          isArchived: false,
-        });
-      }
-
-      const qty = Number(item.quantity) || 1;
-      const price = Number(item.unitPrice) || (product ? (product.sellingPrice || product.pricePerUnit || product.salePrice || 0) : 0);
-      const mult = Number(item.multiplier) || 1;
-      const lineTotal = Number(item.lineTotal) || parseFloat((qty * price).toFixed(2));
-      const costPrice = product ? parseFloat(((product.purchasePrice || 0) * mult).toFixed(2)) : 0;
-
-      subtotal += lineTotal;
-      processedItems.push({
-        product: product ? product._id : undefined,
-        productId: product ? product.productId : (item.productId || undefined),
-        productName: item.productName || product?.name || 'Item',
-        variationName: item.variationName || `${qty} ${item.unit || product?.unit || 'KG'}`,
-        quantity: qty,
-        unit: item.unit || product?.unit || 'KG',
-        multiplier: mult,
-        unitPrice: price,
-        costPrice,
-        lineTotal,
-      });
-    }
-
-    const disc = parseFloat(Number(discount).toFixed(2)) || 0;
-    const grandTotal = Math.max(0, parseFloat((subtotal - disc).toFixed(2)));
-    const paid = paidAmount !== undefined ? parseFloat(Number(paidAmount).toFixed(2)) : grandTotal;
-    const remainingBalance = Math.max(0, parseFloat((grandTotal - paid).toFixed(2)));
-
-    let paymentStatus = 'paid';
-    if (paymentMethod === 'credit_khata' || paid <= 0) {
-      paymentStatus = 'unpaid';
-    } else if (paid < grandTotal) {
-      paymentStatus = 'partial';
-    }
-
-    const receiptNumber = await generateReceiptNumber();
-
-    const sale = await Sale.create({
-      receiptNumber,
-      customer: customerId || undefined,
-      customerName: isWalkIn ? 'Walk-in Customer' : (customerName || 'General Customer'),
-      customerPhone: customerPhone || '',
-      isWalkIn: !!isWalkIn,
-      items: processedItems,
-      subtotal,
-      discount: disc,
-      grandTotal,
-      paidAmount: paid,
-      remainingBalance,
-      paymentMethod,
-      paymentStatus,
-      notes,
-      date: new Date(),
-      saleDate: new Date(),
+    const { sale, transactionUsed } = await createSaleTransaction({
+      payload: body,
+      authUser: auth.user,
     });
 
-    // Stock deduction
-    try {
-      await deductSaleStock(processedItems, sale._id, `Customer Sale #${receiptNumber}`);
-    } catch (stockErr) {
-      console.warn('Stock deduction notice:', stockErr.message);
-    }
-
-    // Customer ledger update for Udhaar / partial payment
-    if (customerId && remainingBalance > 0) {
-      try {
-        await Customer.findByIdAndUpdate(customerId, {
-          $inc: {
-            balance: remainingBalance,
-            totalSpent: grandTotal,
-            totalPurchases: 1,
-          },
-          $set: { lastPurchaseDate: new Date() },
-        });
-      } catch (custErr) {
-        console.warn('Customer ledger update notice:', custErr.message);
-      }
-    }
-
-    return NextResponse.json({ success: true, message: 'Sale completed', sale }, { status: 201 });
+    return NextResponse.json({ success: true, message: 'Sale completed', sale, transactionUsed }, { status: 201 });
   } catch (error) {
+    if (error instanceof PurchaseValidationError || error instanceof TransactionUnsupportedError) {
+      return NextResponse.json({ success: false, message: error.message }, { status: error.statusCode });
+    }
     console.error('Sales POST error:', error);
     return NextResponse.json({ success: false, message: error.message }, { status: 500 });
   }

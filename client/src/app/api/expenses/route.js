@@ -18,6 +18,7 @@ export async function GET(request) {
     const category = searchParams.get('category');
 
     const filter = {};
+    if (auth.user?.shopId) filter.shopId = auth.user.shopId;
     if (startDate || endDate) {
       filter.date = {};
       if (startDate) filter.date.$gte = new Date(startDate);
@@ -67,6 +68,7 @@ export async function POST(request) {
     }
 
     const expense = await Expense.create({
+      shopId: auth.user?.shopId || null,
       title: expenseTitle,
       description: description || '',
       amount,

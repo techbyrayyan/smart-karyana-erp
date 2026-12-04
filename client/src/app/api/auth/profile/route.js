@@ -9,7 +9,8 @@ export async function GET(request) {
     return NextResponse.json({ success: false, message: auth.error }, { status: auth.status });
   }
 
-  let profile = await ShopProfile.findOne();
+  const shopScope = auth.user?.shopId ? { _id: auth.user.shopId } : {};
+  let profile = await ShopProfile.findOne(shopScope);
   if (!profile) {
     profile = await ShopProfile.create({
       storeName: 'Smart Khata Kiryana Store',
@@ -27,7 +28,8 @@ export async function PUT(request) {
   }
 
   const body = await request.json();
-  let profile = await ShopProfile.findOne();
+  const shopScope = auth.user?.shopId ? { _id: auth.user.shopId } : {};
+  let profile = await ShopProfile.findOne(shopScope);
   if (!profile) profile = new ShopProfile();
 
   Object.assign(profile, body);

@@ -20,6 +20,8 @@ export async function GET(request) {
     const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
     const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
 
+    const shopScope = auth.user?.shopId ? { shopId: auth.user.shopId } : {};
+
     // Run all aggregations concurrently
     const [
       totalProducts,
@@ -32,12 +34,13 @@ export async function GET(request) {
       recentPurchases,
       todayStockMovements,
     ] = await Promise.all([
-      Product.countDocuments({ isArchived: false }),
-      Product.countDocuments({ isArchived: false, $expr: { $lte: ['$currentStock', '$minStockAlert'] } }),
-      Customer.countDocuments({ isArchived: false }),
+      Product.countDocuments({ ...shopScope, isArchived: { $ne: true }, isMerged: { $ne: true } }),
+      Product.countDocuments({ ...shopScope, isArchived: { $ne: true }, isMerged: { $ne: true }, $expr: { $lte: ['$currentStock', '$minStockAlert'] } }),
+      Customer.countDocuments({ ...shopScope, isArchived: false }),
       Sale.aggregate([
         {
           $match: {
+            ...shopScope,
             status: { $nin: ['void', 'voided'] },
             $or: [
               { saleDate: { $gte: todayStart, $lte: todayEnd } },
@@ -51,17 +54,20 @@ export async function GET(request) {
       Purchase.aggregate([
         {
           $match: {
+            ...shopScope,
+            status: { $ne: 'cancelled' },
             $or: [
               { purchaseDate: { $gte: todayStart, $lte: todayEnd } },
               { createdAt: { $gte: todayStart, $lte: todayEnd } },
             ],
           },
         },
-        { $group: { _id: null, total: { $sum: '$total' }, count: { $sum: 1 } } },
+        { $group: { _id: null, total: { $sum: { $ifNull: ['$total', '$grandTotal'] } }, count: { $sum: 1 } } },
       ]),
       Expense.aggregate([
         {
           $match: {
+            ...shopScope,
             $or: [
               { date: { $gte: todayStart, $lte: todayEnd } },
               { createdAt: { $gte: todayStart, $lte: todayEnd } },
@@ -70,17 +76,17 @@ export async function GET(request) {
         },
         { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } },
       ]),
-      Sale.find({ status: { $nin: ['void', 'voided'] } })
+      Sale.find({ ...shopScope, status: { $nin: ['void', 'voided'] } })
         .sort({ createdAt: -1, date: -1 })
         .limit(8)
         .select('receiptNumber customerName grandTotal paymentStatus saleDate date createdAt')
         .lean(),
-      Purchase.find({})
+      Purchase.find({ ...shopScope, status: { $ne: 'cancelled' } })
         .sort({ purchaseDate: -1 })
         .limit(5)
-        .select('supplierName invoiceNumber grandTotal purchaseDate')
+        .select('supplierName invoiceNumber grandTotal total purchaseDate')
         .lean(),
-      StockMovement.find({ createdAt: { $gte: todayStart, $lte: todayEnd } })
+      StockMovement.find({ ...shopScope, createdAt: { $gte: todayStart, $lte: todayEnd } })
         .sort({ createdAt: -1 })
         .limit(20)
         .lean(),
@@ -88,7 +94,7 @@ export async function GET(request) {
 
     // Calculate total stock value
     const stockValueAgg = await Product.aggregate([
-      { $match: { isArchived: false } },
+      { $match: { ...shopScope, isArchived: { $ne: true }, isMerged: { $ne: true } } },
       { $group: { _id: null, totalStock: { $sum: '$currentStock' }, totalValue: { $sum: { $multiply: ['$currentStock', '$purchasePrice'] } } } },
     ]);
 

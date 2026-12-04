@@ -3,17 +3,27 @@ import connectDB from '../../../lib/db';
 import Category from '../../../models/Category';
 import Product from '../../../models/Product';
 import { verifyAuth } from '../../../lib/authHelper';
+import { escapeRegex } from '../../../services/stockService';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request) {
   try {
+    const auth = await verifyAuth(request);
+    if (auth.error) {
+      return NextResponse.json({ success: false, message: auth.error }, { status: auth.status });
+    }
+
     await connectDB();
-    const categoriesFromDb = await Category.find().sort({ name: 1 }).lean();
-    
-    // Also discover any distinct categories already used by existing products
-    const productCategories = await Product.distinct('category', { isArchived: false });
-    
+    const shopScope = auth.user?.shopId ? { shopId: auth.user.shopId } : {};
+
+    const categoriesFromDb = await Category.find(shopScope).sort({ name: 1 }).lean();
+    const productCategories = await Product.distinct('category', {
+      ...shopScope,
+      isArchived: { $ne: true },
+      isMerged: { $ne: true },
+    });
+
     const existingNames = new Set(categoriesFromDb.map((c) => c.name.toLowerCase().trim()));
     const extraCategories = [];
 
@@ -56,9 +66,12 @@ export async function POST(request) {
     }
 
     const trimmedName = name.trim();
-    const existing = await Category.findOne({
-      name: { $regex: new RegExp(`^${trimmedName.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i') },
-    }).lean();
+    const existingFilter = {
+      name: { $regex: new RegExp(`^${escapeRegex(trimmedName)}$`, 'i') },
+    };
+    if (auth.user?.shopId) existingFilter.shopId = auth.user.shopId;
+
+    const existing = await Category.findOne(existingFilter).lean();
 
     if (existing) {
       return NextResponse.json({
@@ -69,6 +82,7 @@ export async function POST(request) {
     }
 
     const newCategory = await Category.create({
+      shopId: auth.user?.shopId || null,
       name: trimmedName,
       nameUrdu: (nameUrdu || '').trim(),
       icon: (icon || '').trim(),
@@ -97,6 +111,14 @@ export async function DELETE(request) {
 
     if (!id) {
       return NextResponse.json({ success: false, message: 'Category ID required' }, { status: 400 });
+    }
+
+    const existing = await Category.findById(id);
+    if (!existing) {
+      return NextResponse.json({ success: false, message: 'Category not found' }, { status: 404 });
+    }
+    if (auth.user?.shopId && existing.shopId && String(existing.shopId) !== String(auth.user.shopId)) {
+      return NextResponse.json({ success: false, message: 'Forbidden: cross-shop access denied' }, { status: 403 });
     }
 
     await Category.findByIdAndDelete(id);

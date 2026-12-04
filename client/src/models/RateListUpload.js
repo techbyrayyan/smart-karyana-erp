@@ -59,6 +59,12 @@ const rateListUploadItemSchema = new mongoose.Schema(
 
 const rateListUploadSchema = new mongoose.Schema(
   {
+    shopId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ShopProfile',
+      default: null,
+      index: true,
+    },
     uploadNumber: {
       type: Number,
       unique: true,

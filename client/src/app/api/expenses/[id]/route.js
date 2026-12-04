@@ -10,10 +10,14 @@ export async function DELETE(request, { params }) {
     if (auth.error) return NextResponse.json({ success: false, message: auth.error }, { status: auth.status });
 
     await connectDB();
-    const expense = await Expense.findByIdAndDelete(params.id);
-    if (!expense) {
+    const existing = await Expense.findById(params.id);
+    if (!existing) {
       return NextResponse.json({ success: false, message: 'Expense not found' }, { status: 404 });
     }
+    if (auth.user?.shopId && existing.shopId && String(existing.shopId) !== String(auth.user.shopId)) {
+      return NextResponse.json({ success: false, message: 'Forbidden: cross-shop access denied' }, { status: 403 });
+    }
+    const expense = await Expense.findByIdAndDelete(params.id);
     return NextResponse.json({ success: true, message: 'Expense deleted successfully' });
   } catch (error) {
     return NextResponse.json({ success: false, message: error.message }, { status: 500 });

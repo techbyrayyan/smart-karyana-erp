@@ -1,41 +1,55 @@
 'use client';
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import MobileAppShell from '../../../../components/layout/MobileAppShell';
 import { useLanguage } from '../../../../context/LanguageContext';
 import { aiInvoiceApi, productApi } from '../../../../lib/api';
 import LiveCameraCapture from '../../../../components/camera/LiveCameraCapture';
-import { getProductImage } from '../../../../lib/productImages';
+import {
+  SUPPORTED_PURCHASE_UNITS,
+  normalizeUnitName,
+  resolveUnitConversion,
+  resolveNewProductConversion,
+  calculateTransactionLineTotal,
+} from '../../../../lib/unitConverter';
+import { matchProductToCatalog, normalizeProductText } from '../../../../lib/productMatcher';
+import { validateInvoiceFileMeta, preprocessInvoiceImage } from '../../../../lib/imagePreprocess';
 import {
   Camera,
   Upload,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Trash2,
   Plus,
   RefreshCw,
+  RotateCw,
   Sparkles,
-  Layers,
-  ArrowRight,
   PackageCheck,
   FileText,
-  Image as ImageIcon,
+  Eye,
+  X,
 } from 'lucide-react';
 
 export default function AiScanPage() {
   const router = useRouter();
-  const { t, language } = useLanguage();
+  const { t } = useLanguage();
 
   const cameraInputRef = useRef(null);
   const galleryInputRef = useRef(null);
 
   const [isCameraOpen, setIsCameraOpen] = useState(false);
-  const [selectedFiles, setSelectedFiles] = useState([]);
-  const [previews, setPreviews] = useState([]);
+  // Each entry: { originalFile, previewUrl, rotationDeg, isPdf, name }
+  const [selectedPages, setSelectedPages] = useState([]);
+  const [showOriginalModal, setShowOriginalModal] = useState(false);
+  const [imageWarnings, setImageWarnings] = useState([]);
   const [scanning, setScanning] = useState(false);
   const [scanStep, setScanStep] = useState('upload'); // 'upload' | 'review' | 'success'
   const [error, setError] = useState('');
+
+  // Inventory catalog for client-side re-matching & manual picker
+  const [catalog, setCatalog] = useState([]);
 
   // AI Extracted Review State
   const [invoiceData, setInvoiceData] = useState(null);
@@ -45,117 +59,169 @@ export default function AiScanPage() {
   const [invoiceDate, setInvoiceDate] = useState('');
   const [notes, setNotes] = useState('');
   const [confirming, setConfirming] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState('');
+  const confirmingRef = useRef(false);
 
-  // Handle file selection (camera or gallery)
+  useEffect(() => {
+    productApi
+      .getAll({ includeOutOfStock: 'true' })
+      .then((res) => {
+        if (res.success && Array.isArray(res.products)) {
+          setCatalog(res.products);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const createIdempotencyKey = () =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `pur-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+  const recomputeItemDerivedState = (item) => {
+    const qty = Number(item.quantity);
+    const rate =
+      item.unitPrice === null || item.unitPrice === undefined || item.unitPrice === ''
+        ? null
+        : Number(item.unitPrice);
+    const lineTotal =
+      rate !== null && Number.isFinite(qty) && qty > 0 && Number.isFinite(rate) && rate >= 0
+        ? calculateTransactionLineTotal(qty, rate)
+        : 0;
+
+    const unit = (item.unit || 'KG').trim();
+    const conv = item.matchedProductId
+      ? resolveUnitConversion({
+          quantity: Number.isFinite(qty) ? qty : 0,
+          invoiceUnit: unit,
+          targetBaseUnit: item.matchedProductUnit || item.baseUnit || 'KG',
+          productVariations: item.matchedProductVariations || [],
+          conversionFactor: item.conversionFactor,
+          multiplier: item.multiplier,
+          conversionConfirmed: Boolean(item.conversionConfirmed),
+        })
+      : resolveNewProductConversion({
+          quantity: Number.isFinite(qty) ? qty : 0,
+          invoiceUnit: unit,
+          requestedBaseUnit: item.baseUnit || null,
+          conversionFactor: item.conversionFactor,
+          multiplier: item.multiplier,
+          conversionConfirmed: Boolean(item.conversionConfirmed),
+        });
+
+    const isPriceUnresolved =
+      rate === null || !Number.isFinite(rate) || rate < 0 || (rate === 0 && !item.priceConfirmed);
+
+    return {
+      ...item,
+      lineTotal,
+      isPriceUnresolved,
+      multiplier: conv.ok ? conv.multiplier : null,
+      baseUnit: conv.baseUnit || item.baseUnit || '',
+      baseQuantity: conv.ok ? conv.baseQuantity : null,
+      needsConversionConfirmation: !conv.ok,
+      conversionMessage: conv.ok ? '' : conv.message,
+    };
+  };
+
+  const appendFiles = (incomingFiles) => {
+    const validEntries = [];
+    for (const file of incomingFiles) {
+      const check = validateInvoiceFileMeta(file);
+      if (!check.valid) {
+        setError(check.error);
+        return;
+      }
+      const isPdf = file.type === 'application/pdf';
+      validEntries.push({
+        originalFile: file,
+        previewUrl: isPdf ? null : URL.createObjectURL(file),
+        rotationDeg: 0,
+        isPdf,
+        name: file.name || 'invoice',
+      });
+    }
+
+    setSelectedPages((prev) => [...prev, ...validEntries].slice(0, 5));
+    setError('');
+  };
+
   const handleFileChange = (e) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
-
-    const newFiles = [...selectedFiles, ...files].slice(0, 5); // up to 5 images
-    setSelectedFiles(newFiles);
-
-    const newPreviews = newFiles.map((file) => URL.createObjectURL(file));
-    setPreviews(newPreviews);
-    setError('');
+    appendFiles(files);
+    e.target.value = '';
   };
 
-  // Handle direct snapshot from in-app live mobile camera
   const handleLiveCapture = (file) => {
-    const newFiles = [...selectedFiles, file].slice(0, 5);
-    setSelectedFiles(newFiles);
-    const newPreviews = newFiles.map((f) => URL.createObjectURL(f));
-    setPreviews(newPreviews);
-    setError('');
+    appendFiles([file]);
   };
 
-  const removeFile = (idx) => {
-    const newFiles = selectedFiles.filter((_, i) => i !== idx);
-    setSelectedFiles(newFiles);
-    const newPreviews = previews.filter((_, i) => i !== idx);
-    setPreviews(newPreviews);
+  const rotatePage = (idx) => {
+    setSelectedPages((prev) =>
+      prev.map((pg, i) => (i === idx ? { ...pg, rotationDeg: (pg.rotationDeg + 90) % 360 } : pg))
+    );
   };
 
-  // Fast client-side image compression to speed up upload & prevent timeout on high-res camera photos
-  const compressImage = async (file, maxWidth = 1600, quality = 0.85) => {
-    if (!file.type || !file.type.startsWith('image/') || file.type === 'image/svg+xml') {
-      return file;
-    }
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const img = new window.Image();
-        img.onload = () => {
-          let width = img.width;
-          let height = img.height;
-          if (width > maxWidth || height > maxWidth) {
-            if (width > height) {
-              height = Math.round((height * maxWidth) / width);
-              width = maxWidth;
-            } else {
-              width = Math.round((width * maxWidth) / height);
-              height = maxWidth;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, width, height);
-          canvas.toBlob(
-            (blob) => {
-              if (blob) {
-                const optimized = new File([blob], file.name ? file.name.replace(/\.[^.]+$/, '.jpg') : 'invoice.jpg', {
-                  type: 'image/jpeg',
-                  lastModified: Date.now(),
-                });
-                resolve(optimized);
-              } else {
-                resolve(file);
-              }
-            },
-            'image/jpeg',
-            quality
-          );
-        };
-        img.onerror = () => resolve(file);
-        img.src = e.target.result;
-      };
-      reader.onerror = () => resolve(file);
-      reader.readAsDataURL(file);
+  const removePage = (idx) => {
+    setSelectedPages((prev) => {
+      const target = prev[idx];
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((_, i) => i !== idx);
     });
   };
 
-  // Perform AI Scan
+  // Perform AI Scan (preserving originalFile untouched while sending preprocessed copy)
   const handleStartScan = async () => {
-    if (selectedFiles.length === 0) {
-      setError('Please take a photo or select an invoice image first');
+    if (selectedPages.length === 0) {
+      setError('Please take a photo or select an invoice image/PDF first');
       return;
     }
 
     setScanning(true);
     setError('');
+    setImageWarnings([]);
 
     try {
       const formData = new FormData();
-      for (const file of selectedFiles) {
-        const compressedFile = await compressImage(file, 1600, 0.85);
-        formData.append('invoiceImages', compressedFile);
+      formData.append('mode', 'purchase');
+      const collectedWarnings = [];
+
+      for (const page of selectedPages) {
+        if (page.isPdf) {
+          formData.append('invoiceImages', page.originalFile);
+        } else {
+          const { processedFile, diagnostics } = await preprocessInvoiceImage(page.originalFile, {
+            maxWidth: 2048,
+            quality: 0.9,
+            rotationDeg: page.rotationDeg,
+            enhanceContrast: true,
+          });
+          if (diagnostics?.warnings?.length) {
+            collectedWarnings.push(...diagnostics.warnings);
+          }
+          formData.append('invoiceImages', processedFile);
+        }
       }
+
+      setImageWarnings([...new Set(collectedWarnings)]);
 
       const res = await aiInvoiceApi.scanInvoice(formData);
       const invoiceResult = res.data || res.invoice;
 
       if (res.success && invoiceResult) {
         setInvoiceData(invoiceResult);
+        setIdempotencyKey(createIdempotencyKey());
         setSupplierName(invoiceResult.supplierName || 'General Supplier');
         setInvoiceNumber(invoiceResult.invoiceNumber || `INV-${Date.now().toString().slice(-6)}`);
         setInvoiceDate(invoiceResult.invoiceDate || new Date().toISOString().split('T')[0]);
         setNotes(invoiceResult.notes || '');
-        // Enrich extracted items with high-res grocery images
-        const enrichedItems = (invoiceResult.items || []).map((item) => ({
-          ...item,
-          productImage: item.productImage || getProductImage(item.productName, item.category),
-        }));
+
+        const enrichedItems = (invoiceResult.items || []).map((item) =>
+          recomputeItemDerivedState({
+            ...item,
+          })
+        );
         setItems(enrichedItems);
         setScanStep('review');
       } else {
@@ -163,23 +229,117 @@ export default function AiScanPage() {
       }
     } catch (err) {
       console.error('Scan error:', err);
-      setError(err.message || 'AI OCR could not process image. Please try again with clear lighting.');
+      setError(err.message || 'AI OCR could not process file. Please try again with clearer lighting.');
     } finally {
       setScanning(false);
     }
   };
 
-  // Item Editing Helpers in Review Table
+  // Link/unlink existing product manually
+  const selectProductForRow = (index, prod) => {
+    setItems((prev) => {
+      const copy = [...prev];
+      const current = copy[index];
+      if (!prod) {
+        copy[index] = recomputeItemDerivedState({
+          ...current,
+          matchedProductId: null,
+          matchedDisplayId: null,
+          matchedProductName: null,
+          matchedProductUnit: null,
+          matchedProductVariations: [],
+          matchedProductStock: null,
+          isMatch: false,
+          matchStatus: 'new',
+          needsProductSelection: false,
+          forceCreateNew: true,
+          conversionFactor: null,
+          conversionConfirmed: false,
+        });
+      } else {
+        copy[index] = recomputeItemDerivedState({
+          ...current,
+          productName: prod.name,
+          productNameUrdu: prod.nameUrdu || current.productNameUrdu || '',
+          matchedProductId: prod._id,
+          matchedDisplayId: prod.productId || null,
+          matchedProductName: prod.name,
+          matchedProductUnit: prod.unit,
+          matchedProductVariations: prod.variations || [],
+          matchedProductStock: prod.currentStock,
+          isMatch: true,
+          matchStatus: 'matched',
+          needsProductSelection: false,
+          forceCreateNew: false,
+          conversionFactor: null,
+          conversionConfirmed: false,
+        });
+      }
+      return copy;
+    });
+  };
+
+  // Item Editing Helpers in Review Table (clears stale match if shopkeeper renames item!)
   const updateItem = (index, field, value) => {
     setItems((prev) => {
       const copy = [...prev];
-      copy[index][field] = value;
-      // Auto recalculate line total if qty or unit price changes
-      if (field === 'quantity' || field === 'unitPrice') {
-        const q = Number(field === 'quantity' ? value : copy[index].quantity) || 0;
-        const p = Number(field === 'unitPrice' ? value : copy[index].unitPrice) || 0;
-        copy[index].lineTotal = parseFloat((q * p).toFixed(2));
+      const nextItem = { ...copy[index], [field]: value };
+
+      if (field === 'productName') {
+        // Clear stale matchedProductId if edited name differs from matched product name
+        if (
+          nextItem.matchedProductId &&
+          normalizeProductText(value) !== normalizeProductText(nextItem.matchedProductName || '')
+        ) {
+          nextItem.matchedProductId = null;
+          nextItem.matchedDisplayId = null;
+          nextItem.matchedProductName = null;
+          nextItem.matchedProductUnit = null;
+          nextItem.matchedProductVariations = [];
+          nextItem.isMatch = false;
+          nextItem.forceCreateNew = false;
+
+          if (String(value).trim() && catalog.length > 0) {
+            const reMatch = matchProductToCatalog({ productName: value }, catalog);
+            if (reMatch.status === 'matched' && reMatch.product) {
+              nextItem.matchedProductId = reMatch.product._id;
+              nextItem.matchedDisplayId = reMatch.product.productId || null;
+              nextItem.matchedProductName = reMatch.product.name;
+              nextItem.matchedProductUnit = reMatch.product.unit;
+              nextItem.matchedProductVariations = reMatch.product.variations || [];
+              nextItem.isMatch = true;
+              nextItem.matchStatus = 'matched';
+              nextItem.needsProductSelection = false;
+              nextItem.candidateMatches = [];
+            } else if (reMatch.status === 'ambiguous') {
+              nextItem.matchStatus = 'ambiguous';
+              nextItem.needsProductSelection = true;
+              nextItem.candidateMatches = reMatch.candidates.map((c) => c.product);
+            } else {
+              nextItem.matchStatus = 'new';
+              nextItem.needsProductSelection = false;
+              nextItem.candidateMatches = [];
+            }
+          }
+        }
       }
+
+      if (field === 'unitPrice') {
+        const num = value === '' ? null : Number(value);
+        if (num !== null && Number.isFinite(num) && num > 0) {
+          nextItem.priceConfirmed = true;
+        }
+      }
+      if (field === 'unit') {
+        nextItem.conversionFactor = null;
+        nextItem.conversionConfirmed = false;
+      }
+      if (field === 'conversionFactor') {
+        const factor = Number(value);
+        nextItem.conversionConfirmed = Number.isFinite(factor) && factor > 0;
+      }
+
+      copy[index] = recomputeItemDerivedState(nextItem);
       return copy;
     });
   };
@@ -191,51 +351,115 @@ export default function AiScanPage() {
   const addNewItem = () => {
     setItems((prev) => [
       ...prev,
-      {
+      recomputeItemDerivedState({
         tempId: `custom-${Date.now()}`,
         productName: 'New Item',
         quantity: 1,
         unit: 'KG',
-        unitPrice: 100,
-        lineTotal: 100,
+        unitPrice: '',
+        lineTotal: 0,
+        priceConfirmed: false,
         multiplier: 1,
+        baseUnit: 'KG',
+        conversionConfirmed: true,
         isMatch: false,
-        needsReview: false,
-      },
+        matchStatus: 'new',
+        needsReview: true,
+      }),
     ]);
   };
 
-  // Recalculate totals
   const subtotal = items.reduce((sum, item) => sum + (Number(item.lineTotal) || 0), 0);
   const grandTotal = subtotal;
 
-  // Confirm Purchase & Update Stock in MongoDB
+  const extractedTotal = invoiceData?.extractedGrandTotal;
+  const hasGrandTotalDiscrepancy =
+    extractedTotal !== null &&
+    extractedTotal !== undefined &&
+    extractedTotal > 0 &&
+    Math.abs(grandTotal - extractedTotal) > Math.max(1, extractedTotal * 0.01);
+
   const handleConfirmPurchase = async () => {
+    if (confirmingRef.current || confirming) return;
+
     if (items.length === 0) {
       setError('Please add at least one line item');
       return;
     }
 
+    const ambiguousItem = items.find((it) => it.needsProductSelection && !it.matchedProductId && !it.forceCreateNew);
+    if (ambiguousItem) {
+      setError(
+        `Multiple inventory matches exist for "${ambiguousItem.productName}". Please select the existing SKU or choose "Create New SKU".`
+      );
+      return;
+    }
+
+    const unresolvedPriceItem = items.find((it) => it.isPriceUnresolved);
+    if (unresolvedPriceItem) {
+      setError(
+        `Purchase rate is unresolved for "${unresolvedPriceItem.productName}". Please enter the purchase rate or confirm zero cost.`
+      );
+      return;
+    }
+
+    const unresolvedUnitItem = items.find((it) => it.needsConversionConfirmation);
+    if (unresolvedUnitItem) {
+      setError(
+        unresolvedUnitItem.conversionMessage ||
+          `Please confirm unit conversion factor for "${unresolvedUnitItem.productName}" (${unresolvedUnitItem.unit}).`
+      );
+      return;
+    }
+
+    confirmingRef.current = true;
     setConfirming(true);
     setError('');
 
     try {
+      const activeKey = idempotencyKey || createIdempotencyKey();
+      if (!idempotencyKey) setIdempotencyKey(activeKey);
+
       const preparedItems = items.map((it) => ({
         ...it,
-        productImage: it.productImage || getProductImage(it.productName, it.category),
+        product: it.matchedProductId || it.product || null,
+        originalQuantity: Number(it.quantity),
+        originalUnit: it.unit,
+        unitPrice: Number(it.unitPrice),
       }));
 
       const payload = {
+        idempotencyKey: activeKey,
         supplierName,
         invoiceNumber,
         purchaseDate: invoiceDate,
         items: preparedItems,
         subtotal,
         total: grandTotal,
+        grandTotal,
         paymentStatus: 'paid',
         paidAmount: grandTotal,
         invoiceImageUrl: invoiceData?.primaryImageUrl || '',
         notes,
+        aiExtractionSnapshot: invoiceData
+          ? {
+              supplierName: invoiceData.supplierName,
+              invoiceNumber: invoiceData.invoiceNumber,
+              invoiceDate: invoiceData.invoiceDate,
+              extractedGrandTotal: invoiceData.extractedGrandTotal,
+              language: invoiceData.language,
+              documentType: invoiceData.documentType,
+              modelUsed: invoiceData.modelUsed,
+              items: (invoiceData.items || []).map((orig) => ({
+                originalText: orig.originalText,
+                productName: orig.productName,
+                quantity: orig.quantity,
+                unit: orig.unit,
+                unitPrice: orig.extractedUnitPrice ?? orig.unitPrice,
+                lineTotal: orig.extractedLineTotal ?? orig.lineTotal,
+              })),
+            }
+          : null,
       };
 
       const res = await aiInvoiceApi.confirmPurchase(payload);
@@ -248,6 +472,7 @@ export default function AiScanPage() {
     } catch (err) {
       setError(err.message || 'Error confirming purchase');
     } finally {
+      confirmingRef.current = false;
       setConfirming(false);
     }
   };
@@ -264,7 +489,6 @@ export default function AiScanPage() {
       {/* STEP 1: UPLOAD / CAMERA CAPTURE */}
       {scanStep === 'upload' && (
         <div className="space-y-4">
-          {/* Main Info Card */}
           <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-card-soft text-center">
             <div className="w-14 h-14 rounded-2xl bg-kiryana-lightGreen text-kiryana-darkGreen mx-auto flex items-center justify-center mb-3">
               <Camera className="w-7 h-7" />
@@ -272,7 +496,6 @@ export default function AiScanPage() {
             <h3 className="text-sm font-bold text-gray-900">{t('scanTitle')}</h3>
             <p className="text-xs text-gray-500 mt-1">{t('scanSubtitle')}</p>
 
-            {/* Hidden Inputs */}
             <input
               type="file"
               ref={cameraInputRef}
@@ -290,16 +513,13 @@ export default function AiScanPage() {
               className="hidden"
             />
 
-            {/* Primary Action Buttons */}
             <div className="grid grid-cols-2 gap-2.5 mt-5">
               <button
                 type="button"
                 onClick={() => {
-                  // If browser supports getUserMedia, open custom live camera viewfinder
                   if (navigator?.mediaDevices?.getUserMedia) {
                     setIsCameraOpen(true);
                   } else {
-                    // Fallback to system camera input
                     cameraInputRef.current?.click();
                   }
                 }}
@@ -321,7 +541,6 @@ export default function AiScanPage() {
               </button>
             </div>
 
-            {/* Live In-App Camera Viewfinder Modal */}
             <LiveCameraCapture
               isOpen={isCameraOpen}
               onClose={() => setIsCameraOpen(false)}
@@ -329,22 +548,45 @@ export default function AiScanPage() {
             />
           </div>
 
-          {/* Selected Previews */}
-          {previews.length > 0 && (
+          {selectedPages.length > 0 && (
             <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-card-soft space-y-3">
               <div className="flex items-center justify-between text-xs font-bold text-gray-700">
-                <span>Selected Invoice Pages ({previews.length})</span>
-                <span className="text-[10px] text-gray-400">Max 5 pages</span>
+                <span>Selected Invoice Pages ({selectedPages.length})</span>
+                <span className="text-[10px] text-gray-400">Max 5 pages • Tap rotate if sideways</span>
               </div>
 
               <div className="grid grid-cols-3 gap-2">
-                {previews.map((src, idx) => (
-                  <div key={idx} className="relative aspect-square rounded-xl overflow-hidden border border-gray-200 group">
-                    <img src={src} alt={`Page ${idx + 1}`} className="w-full h-full object-cover" />
+                {selectedPages.map((pg, idx) => (
+                  <div key={idx} className="relative aspect-square rounded-xl overflow-hidden border border-gray-200 bg-gray-50 flex items-center justify-center">
+                    {pg.isPdf ? (
+                      <div className="text-center p-2">
+                        <FileText className="w-7 h-7 mx-auto text-rose-500" />
+                        <span className="text-[9px] font-bold text-gray-700 block truncate max-w-[80px] mt-1">
+                          {pg.name}
+                        </span>
+                      </div>
+                    ) : (
+                      <img
+                        src={pg.previewUrl}
+                        alt={`Page ${idx + 1}`}
+                        style={{ transform: `rotate(${pg.rotationDeg}deg)` }}
+                        className="w-full h-full object-cover transition-transform"
+                      />
+                    )}
+                    {!pg.isPdf && (
+                      <button
+                        type="button"
+                        onClick={() => rotatePage(idx)}
+                        className="absolute bottom-1 left-1 bg-black/65 text-white rounded-full p-1"
+                        title="Rotate 90°"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => removeFile(idx)}
-                      className="absolute top-1 right-1 bg-black/60 text-white rounded-full p-1"
+                      onClick={() => removePage(idx)}
+                      className="absolute top-1 right-1 bg-black/65 text-white rounded-full p-1"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -352,7 +594,6 @@ export default function AiScanPage() {
                 ))}
               </div>
 
-              {/* Scan Now CTA */}
               <button
                 type="button"
                 disabled={scanning}
@@ -376,9 +617,54 @@ export default function AiScanPage() {
         </div>
       )}
 
-      {/* STEP 2: AI REVIEW SCREEN (Detailed Editable Table) */}
+      {/* STEP 2: AI REVIEW SCREEN */}
       {scanStep === 'review' && (
         <div className="space-y-4">
+          {/* Original Image Preview Toggle & Image Quality Warnings */}
+          {selectedPages.length > 0 && (
+            <div className="bg-white p-3 rounded-2xl border border-gray-100 shadow-card-soft space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold text-gray-700">
+                  Original Invoice ({selectedPages.length} {selectedPages.length === 1 ? 'page' : 'pages'})
+                  {invoiceData?.modelUsed && (
+                    <span className="text-[9px] text-gray-400 font-normal ml-1.5">• {invoiceData.modelUsed}</span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowOriginalModal(true)}
+                  className="text-[11px] font-bold text-kiryana-freshGreen flex items-center gap-1 bg-kiryana-lightGreen px-2.5 py-1 rounded-lg"
+                >
+                  <Eye className="w-3.5 h-3.5" /> View Original
+                </button>
+              </div>
+              {imageWarnings.length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl p-2 text-[10px] text-amber-900 space-y-0.5">
+                  {imageWarnings.map((w, i) => (
+                    <div key={i} className="flex items-center gap-1">
+                      <AlertTriangle className="w-3 h-3 flex-shrink-0" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Math Discrepancy Alert */}
+          {hasGrandTotalDiscrepancy && (
+            <div className="p-3 bg-amber-50 border border-amber-300 text-amber-900 text-[11px] rounded-2xl flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5 text-amber-600" />
+              <div>
+                <span className="font-bold block">Invoice Total Discrepancy Detected</span>
+                <span>
+                  Calculated lines total Rs. {grandTotal.toFixed(2)}, while printed invoice total read Rs.{' '}
+                  {Number(extractedTotal).toFixed(2)}. Please verify rates/quantities below.
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Invoice Meta Card */}
           <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-card-soft space-y-2.5">
             <div className="flex items-center justify-between border-b border-gray-100 pb-2">
@@ -424,7 +710,7 @@ export default function AiScanPage() {
             </div>
           </div>
 
-          {/* Extracted Line Items Review Header */}
+          {/* Extracted Line Items Header */}
           <div className="flex items-center justify-between px-1">
             <h3 className="text-xs font-bold text-gray-800 uppercase tracking-wider flex items-center gap-1.5">
               <PackageCheck className="w-4 h-4 text-kiryana-freshGreen" />
@@ -445,18 +731,35 @@ export default function AiScanPage() {
             {items.map((item, idx) => (
               <div
                 key={item.tempId || idx}
-                className="bg-white p-3 rounded-2xl border border-gray-100 shadow-card-soft space-y-2 relative"
+                className={`bg-white p-3 rounded-2xl border shadow-card-soft space-y-2 relative ${
+                  item.needsReview ? 'border-amber-300' : 'border-gray-100'
+                }`}
               >
-                {/* Match indicator pill */}
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5">
-                    {item.isMatch ? (
+                {/* Match & Confidence Header */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {item.isMatch && item.matchedProductId ? (
                       <span className="text-[9px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full flex items-center gap-0.5">
                         <CheckCircle2 className="w-3 h-3" /> Matched: {item.matchedProductName}
+                      </span>
+                    ) : item.needsProductSelection ? (
+                      <span className="text-[9px] bg-rose-100 text-rose-800 font-bold px-2 py-0.5 rounded-full flex items-center gap-0.5">
+                        <AlertTriangle className="w-3 h-3" /> Select Existing or New
                       </span>
                     ) : (
                       <span className="text-[9px] bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded-full flex items-center gap-0.5">
                         <Sparkles className="w-3 h-3" /> {t('createNew')}
+                      </span>
+                    )}
+                    {typeof item.confidence === 'number' && (
+                      <span
+                        className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                          item.confidence >= 0.85
+                            ? 'bg-gray-100 text-gray-600'
+                            : 'bg-amber-100 text-amber-800 font-bold'
+                        }`}
+                      >
+                        {Math.round(item.confidence * 100)}%
                       </span>
                     )}
                   </div>
@@ -470,33 +773,85 @@ export default function AiScanPage() {
                   </button>
                 </div>
 
-                {/* Product Image & Name Input */}
-                <div className="flex items-center gap-2.5">
-                  <div className="w-12 h-12 rounded-xl overflow-hidden bg-gray-100 flex-shrink-0 border border-gray-200 shadow-inner">
-                    <img
-                      src={item.productImage || getProductImage(item.productName, item.category)}
-                      alt={item.productName}
-                      className="w-full h-full object-cover"
-                      onError={(e) => {
-                        e.target.onerror = null;
-                        e.target.src = 'https://images.unsplash.com/photo-1542838132-92c53300491e?auto=format&fit=crop&w=400&q=80';
-                      }}
-                    />
+                {/* Original Extracted Text (when different) */}
+                {item.originalText && item.originalText !== item.productName && (
+                  <div className="text-[10px] text-gray-500 bg-gray-50 px-2 py-1 rounded-lg truncate">
+                    Raw OCR: <span className="font-semibold text-gray-700">{item.originalText}</span>
                   </div>
+                )}
 
-                  <div className="flex-1">
+                {/* Product Name Input & Manual Match Selector */}
+                <div className="flex items-center gap-2.5">
+                  <div className="flex-1 space-y-1">
                     <input
                       type="text"
                       value={item.productName}
-                      onChange={(e) => {
-                        updateItem(idx, 'productName', e.target.value);
-                        updateItem(idx, 'productImage', getProductImage(e.target.value, item.category));
-                      }}
+                      onChange={(e) => updateItem(idx, 'productName', e.target.value)}
                       placeholder="Product Name"
                       className="w-full bg-kiryana-softBg border border-gray-200 rounded-lg p-2 text-xs font-bold text-gray-900 focus:bg-white focus:border-kiryana-freshGreen transition-colors"
                     />
+                    {catalog.length > 0 && (
+                      <select
+                        value={item.matchedProductId || ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (!val) {
+                            selectProductForRow(idx, null);
+                          } else {
+                            const found = catalog.find((p) => String(p._id) === val);
+                            if (found) selectProductForRow(idx, found);
+                          }
+                        }}
+                        className="w-full bg-white border border-gray-200 rounded-lg px-2 py-1 text-[10px] text-gray-700 font-semibold"
+                      >
+                        <option value="">Create as new inventory SKU...</option>
+                        {catalog.map((p) => (
+                          <option key={p._id} value={p._id}>
+                            Link existing: {p.name} ({p.currentStock} {p.unit})
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 </div>
+
+                {/* Ambiguous Candidate Picker */}
+                {item.needsProductSelection && item.candidateMatches?.length > 0 && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-xl p-2 text-[10px] space-y-1.5">
+                    <span className="font-bold text-rose-900 block">
+                      Ambiguous SKU — select matching product or create new:
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {item.candidateMatches.map((cand) => (
+                        <button
+                          key={cand._id}
+                          type="button"
+                          onClick={() => {
+                            const full = catalog.find((p) => String(p._id) === String(cand._id)) || cand;
+                            selectProductForRow(idx, full);
+                          }}
+                          className="px-2 py-1 bg-white border border-rose-300 rounded-lg font-bold text-gray-800 hover:bg-emerald-50"
+                        >
+                          {cand.name} ({cand.currentStock} {cand.unit})
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => selectProductForRow(idx, null)}
+                        className="px-2 py-1 bg-amber-200 text-amber-950 rounded-lg font-bold"
+                      >
+                        Create New SKU
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Warnings / Alternatives */}
+                {item.warnings?.length > 0 && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 text-[10px] text-amber-900">
+                    {item.warnings.join(' • ')}
+                  </div>
+                )}
 
                 {/* Grid for Qty, Unit, Unit Price, Line Total */}
                 <div className="grid grid-cols-4 gap-1.5 text-center">
@@ -515,6 +870,7 @@ export default function AiScanPage() {
                     <label className="text-[9px] text-gray-400 block">Unit</label>
                     <input
                       type="text"
+                      list="kiryana-purchase-units"
                       value={item.unit}
                       onChange={(e) => updateItem(idx, 'unit', e.target.value)}
                       className="w-full bg-kiryana-softBg border border-gray-200 rounded-lg p-1.5 text-xs text-center font-bold"
@@ -526,9 +882,14 @@ export default function AiScanPage() {
                     <input
                       type="number"
                       step="any"
-                      value={item.unitPrice}
+                      placeholder="Enter rate"
+                      value={item.unitPrice ?? ''}
                       onChange={(e) => updateItem(idx, 'unitPrice', e.target.value)}
-                      className="w-full bg-kiryana-softBg border border-gray-200 rounded-lg p-1.5 text-xs font-mono font-bold text-center"
+                      className={`w-full rounded-lg p-1.5 text-xs font-mono font-bold text-center border ${
+                        item.isPriceUnresolved
+                          ? 'bg-amber-50 border-amber-400 text-amber-900'
+                          : 'bg-kiryana-softBg border-gray-200'
+                      }`}
                     />
                   </div>
 
@@ -539,11 +900,118 @@ export default function AiScanPage() {
                     </div>
                   </div>
                 </div>
+
+                {!item.needsConversionConfirmation && item.baseQuantity !== null && (
+                  <div className="text-[10px] text-emerald-700 bg-emerald-50/70 px-2.5 py-1 rounded-lg flex items-center justify-between">
+                    <span>
+                      Stock update: +{item.baseQuantity} {item.baseUnit || item.unit}
+                    </span>
+                    {item.rateNormalizedFromBaseUnit && (
+                      <span className="text-amber-700 font-semibold">Rate converted to per-{item.unit}</span>
+                    )}
+                  </div>
+                )}
+
+                {item.isPriceUnresolved && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 text-[10px] text-amber-900 flex items-center justify-between gap-2">
+                    <span>Purchase rate missing on invoice. Enter rate above or confirm Rs. 0.</span>
+                    <label className="flex items-center gap-1 font-bold whitespace-nowrap cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(item.priceConfirmed && Number(item.unitPrice) === 0)}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            setItems((prev) => {
+                              const copy = [...prev];
+                              copy[idx] = recomputeItemDerivedState({
+                                ...copy[idx],
+                                unitPrice: 0,
+                                priceConfirmed: true,
+                              });
+                              return copy;
+                            });
+                          } else {
+                            updateItem(idx, 'priceConfirmed', false);
+                          }
+                        }}
+                      />
+                      Confirm Rs. 0
+                    </label>
+                  </div>
+                )}
+
+                {item.needsConversionConfirmation && (
+                  <div className="bg-amber-50 border border-amber-300 rounded-xl p-2.5 space-y-2 text-[10px] text-amber-900">
+                    <div className="font-bold">
+                      {item.conversionMessage || `Confirm conversion for ${item.unit}`}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!item.matchedProductId && (
+                        <select
+                          value={item.baseUnit || (normalizeUnitName(item.unit) === 'Bori' ? 'KG' : 'Piece')}
+                          onChange={(e) => updateItem(idx, 'baseUnit', e.target.value)}
+                          className="bg-white border border-amber-300 rounded-lg px-2 py-1 text-[11px] font-bold"
+                        >
+                          <option value="KG">KG</option>
+                          <option value="Gram">Gram</option>
+                          <option value="Piece">Piece</option>
+                          <option value="Packet">Packet</option>
+                          <option value="Liter">Liter</option>
+                          <option value={normalizeUnitName(item.unit) || item.unit}>
+                            {normalizeUnitName(item.unit) || item.unit} (1:1)
+                          </option>
+                        </select>
+                      )}
+                      <div className="flex items-center gap-1 flex-1 min-w-[140px]">
+                        <span className="font-semibold whitespace-nowrap">1 {item.unit} =</span>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          placeholder="e.g. 50"
+                          value={item.conversionFactor ?? ''}
+                          onChange={(e) => updateItem(idx, 'conversionFactor', e.target.value)}
+                          className="w-20 bg-white border border-amber-300 rounded-lg px-2 py-1 text-[11px] font-mono font-bold text-center"
+                        />
+                        <span className="font-semibold">
+                          {item.baseUnit || item.matchedProductUnit || 'Base Unit'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setItems((prev) => {
+                            const copy = [...prev];
+                            const targetUnit =
+                              copy[idx].matchedProductUnit ||
+                              copy[idx].baseUnit ||
+                              normalizeUnitName(copy[idx].unit) ||
+                              copy[idx].unit;
+                            copy[idx] = recomputeItemDerivedState({
+                              ...copy[idx],
+                              baseUnit: targetUnit,
+                              conversionFactor: 1,
+                              conversionConfirmed: true,
+                            });
+                            return copy;
+                          });
+                        }}
+                        className="px-2 py-1 bg-amber-200 hover:bg-amber-300 text-amber-950 font-bold rounded-lg"
+                      >
+                        Use 1:1
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
+            <datalist id="kiryana-purchase-units">
+              {SUPPORTED_PURCHASE_UNITS.map((u) => (
+                <option key={u} value={u} />
+              ))}
+            </datalist>
           </div>
 
-          {/* Grand Total Summary Box */}
           <div className="bg-kiryana-darkGreen text-white p-4 rounded-2xl shadow-md">
             <div className="flex justify-between items-center text-xs text-kiryana-lightGreen">
               <span>Total Items:</span>
@@ -555,7 +1023,6 @@ export default function AiScanPage() {
             </div>
           </div>
 
-          {/* Confirm Button */}
           <button
             type="button"
             disabled={confirming}
@@ -574,6 +1041,39 @@ export default function AiScanPage() {
               </>
             )}
           </button>
+        </div>
+      )}
+
+      {/* Original Preview Modal */}
+      {showOriginalModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex flex-col p-4">
+          <div className="flex items-center justify-between text-white mb-2">
+            <span className="text-xs font-bold">Original Invoice Pages</span>
+            <button
+              type="button"
+              onClick={() => setShowOriginalModal(false)}
+              className="p-1.5 rounded-full bg-white/20"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto space-y-3">
+            {selectedPages.map((pg, i) =>
+              pg.isPdf ? (
+                <div key={i} className="bg-white rounded-xl p-4 text-center text-xs font-bold">
+                  PDF Document: {pg.name}
+                </div>
+              ) : (
+                <img
+                  key={i}
+                  src={pg.previewUrl}
+                  alt={`Original ${i + 1}`}
+                  style={{ transform: `rotate(${pg.rotationDeg}deg)` }}
+                  className="w-full rounded-xl bg-white"
+                />
+              )
+            )}
+          </div>
         </div>
       )}
 
@@ -608,10 +1108,14 @@ export default function AiScanPage() {
           <div className="grid grid-cols-2 gap-2 pt-2">
             <button
               onClick={() => {
+                selectedPages.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
                 setScanStep('upload');
-                setSelectedFiles([]);
-                setPreviews([]);
+                setSelectedPages([]);
                 setItems([]);
+                setInvoiceData(null);
+                setImageWarnings([]);
+                setIdempotencyKey('');
+                setError('');
               }}
               className="py-3 px-3 bg-gray-100 hover:bg-gray-200 text-gray-800 font-bold rounded-xl text-xs"
             >

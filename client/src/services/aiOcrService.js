@@ -1,53 +1,147 @@
 import Product from '../models/Product.js';
 import { calculateLinePrice, getProductUnitType } from '../lib/pricingCalculator.js';
+import {
+  normalizeUnitName,
+  resolveUnitConversion,
+  resolveNewProductConversion,
+  reconcileExtractedTransactionRate,
+  roundAmount,
+} from '../lib/unitConverter.js';
+import { matchProductToCatalog } from '../lib/productMatcher.js';
 
-const INVOICE_PROMPT = `
-You are an expert Kiryana / Grocery Wholesale Invoice and Cash Memo parser for Pakistan/South Asian grocery businesses.
-Analyze this supplier invoice, cash receipt, or handwritten grocery slip / parchi carefully.
-It may be:
-- Printed / typed wholesale invoice (from Akbari Mandi, Jodia Bazaar, wholesale grain distributors, FMCG distributors like Unilever, Nestlé, National Foods, Shan, Tapal, etc.)
-- Thermal receipt slip
-- Handwritten note / parchi in Urdu script (e.g. چینی, آٹا, چاول, ٹوٹا چاول, دال چنا, دال مسور, گھی, کوکنگ آئل, صابن, لکس, شیمپو, مصالحہ جات)
-- Mixed English, Roman Urdu, or Urdu.
+const MODEL_AVAILABILITY_CACHE = new Map();
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 
-Extract EVERY single item from the slip/invoice without omitting any line.
+/**
+ * Build ordered candidate AI model list strictly respecting environment configuration.
+ * Never overrides an explicitly configured AI_OCR_MODEL.
+ */
+export function getCandidateModels() {
+  const configuredModel = (process.env.AI_OCR_MODEL || '').trim();
+  const envFallbacks = (process.env.AI_OCR_FALLBACK_MODELS || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
 
-Return ONLY a strict JSON object with this exact structure:
-{
-  "supplierName": "Name of wholesale supplier / mandi shop or General Kiryana Supplier",
-  "invoiceNumber": "Invoice or memo number if visible, otherwise generate sensible memo id like INV-DATE",
-  "invoiceDate": "YYYY-MM-DD formatted date, or current date if not visible",
-  "items": [
-    {
-      "productName": "Product name in English or common Roman name (e.g. Sugar, Super Basmati Rice, Atta, Chana Daal, Banaspati Ghee, Lux Soap)",
-      "productNameUrdu": "Exact Urdu script name (e.g. چینی, چاول, آٹا, دال چنا, بناسپتی گھی, لکس صابن)",
-      "quantity": 1,
-      "unit": "KG / Gram / Liter / ML / Packet / Piece / Dozen / Box / Bori / Peti",
-      "unitPrice": 0,
-      "lineTotal": 0,
-      "multiplier": 1.0,
-      "category": "Atta / Grains | Daalen / Pulses | Ghee / Cooking Oil | Spices / Masalay | Beverages | Dairy | Snacks | Soaps & Detergents | General Kiryana",
-      "confidence": 0.95
-    }
-  ],
-  "subtotal": 0,
-  "discount": 0,
-  "tax": 0,
-  "grandTotal": 0,
-  "notes": "Any notes or payment terms"
+  const defaultFallbacks = ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+  const list = [
+    ...(configuredModel ? [configuredModel] : []),
+    ...envFallbacks,
+    ...defaultFallbacks,
+  ];
+  return list.filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
 }
 
-Important parsing rules for Urdu & Kiryana items:
-1. Handwritten Urdu Slips & Missing Prices:
-   - On grocery shopping lists, customer slips, or parchis, prices are often NOT written (only items and quantities are written, e.g. "چاول 1 کلو", "آٹا 2 کلو", "چنے کی دال 1 کلو", "لکس صابن 2").
-   - If unit price or line total is NOT explicitly written on the slip, set unitPrice: 0 and lineTotal: 0. Do NOT drop, skip, or fail the item!
-2. Urdu Numerals & Fractional Quantities:
-   - Convert Urdu numerals (۱, ۲, ۳, ۴, ۵, ۶, ۷, ۸, ۹, ۰) or written numbers (ایک, دو, تین, آدھا = 0.5, پاؤ = 0.25) to standard numeric quantities.
-3. Quantities & Units:
-   - If quantity is omitted or just a count like "لکس صابن 2", set quantity: 2, unit: "Piece".
-   - Default base units: "KG", "Liter", "Piece", "Packet", "Dozen", "Bori".
-4. Numbers must be numeric (not strings).
+/**
+ * Verify model availability via Gemini models metadata endpoint (cached briefly).
+ * Falls back gracefully if metadata endpoint is blocked or unreachable.
+ */
+async function checkModelAvailability(model, apiKey, signal) {
+  const cached = MODEL_AVAILABILITY_CACHE.get(model);
+  if (cached && Date.now() - cached.checkedAt < MODEL_CACHE_TTL_MS) {
+    return cached.available;
+  }
+
+  try {
+    const metaUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}?key=${apiKey}`;
+    const res = await fetch(metaUrl, { method: 'GET', signal });
+    if (res.ok) {
+      MODEL_AVAILABILITY_CACHE.set(model, { available: true, checkedAt: Date.now() });
+      return true;
+    }
+    if (res.status === 404) {
+      MODEL_AVAILABILITY_CACHE.set(model, { available: false, checkedAt: Date.now() });
+      return false;
+    }
+  } catch {
+    // Network/timeout on metadata check: allow generateContent attempt directly
+  }
+  return true;
+}
+
+function buildCatalogDigest(existingProducts = []) {
+  if (!Array.isArray(existingProducts) || existingProducts.length === 0) return '';
+  const sample = existingProducts
+    .filter((p) => p && !p.isArchived && !p.isMerged)
+    .slice(0, 150)
+    .map((p) => {
+      const parts = [p.name];
+      if (p.nameUrdu) parts.push(p.nameUrdu);
+      if (p.brand) parts.push(`brand:${p.brand}`);
+      if (p.variant) parts.push(`var:${p.variant}`);
+      if (p.packSize) parts.push(`size:${p.packSize}`);
+      parts.push(`unit:${p.unit || 'KG'}`);
+      return `- ${parts.join(' | ')}`;
+    });
+  return sample.join('\n');
+}
+
+function buildInvoicePrompt(catalogDigest = '') {
+  return `
+You are an expert Pakistani / South Asian Kiryana & Wholesale Grocery Invoice and Cash Memo parser.
+Analyze this supplier invoice, thermal receipt, PDF bill, or handwritten grocery slip / parchi carefully.
+It may be in English, Urdu script, Roman Urdu, or mixed Urdu + English, printed or handwritten.
+
+Extract EVERY single line item accurately without omitting any row (even on 50+ item invoices).
+
+Common Kiryana / Pakistani grocery equivalences & units:
+- Sabun / saboon / صابن = Soap
+- Cheeni / chini / چینی = Sugar
+- Aata / atta / آٹا = Wheat Flour
+- Chawal / چاول = Rice
+- Daal / dal / دال = Lentils / Pulses
+- Ghee / گھی = Cooking Ghee
+- Tail / تیل = Cooking Oil
+- Units: KG (کلو), Gram (گرام), MG (ملی گرام), Pao (پاؤ = 0.25 KG), Half KG (آدھا کلو = 0.5 KG), Maund (من = 40 KG), Liter (لیٹر), ML, Piece (عدد/پیس), Packet (پیکٹ), Dozen (درجن), Bori (بوری), Peti (پیٹی), Box (ڈبہ).
+
+CRITICAL ACCURACY RULES:
+1. Preserve "originalText" exactly as written/printed on the invoice line (in Urdu, Roman Urdu, or English), AND provide a clean "normalizedName" (English/common grocery name) plus "productNameUrdu" if applicable.
+2. NEVER invent or fabricate unreadable numbers or names! If a rate, quantity, or name is unreadable/missing, set that numeric field to null (NOT a guessed price), lower its fieldConfidence (< 0.6), and explain in "warnings".
+3. Convert Urdu numerals (۱,۲,۳,۴,۵,۶,۷,۸,۹,۰) and written fractions (آدھا = 0.5, پاؤ = 0.25, ڈیڑھ = 1.5, اڑھائی = 2.5) to standard JSON numbers.
+4. Keep pack size, variant, and brand distinct (e.g., "Lux Sabun 100g" vs "Lux Sabun 125g", "Rice" vs "Rice Tota").
+5. Provide "alternatives" (up to 2) if an unreadable or handwritten word could be read in two ways.
+${catalogDigest ? `\nExisting Shop Inventory Catalog (use exact product names when clearly matching an existing SKU, without forcing mismatches):\n${catalogDigest}\n` : ''}
+Return ONLY a strict JSON object matching this exact schema:
+{
+  "supplierName": "Supplier / mandi shop name or null if unreadable",
+  "invoiceNumber": "Invoice / memo number if visible, else null",
+  "invoiceDate": "YYYY-MM-DD formatted date if visible, else null",
+  "language": "en | ur | roman_ur | mixed",
+  "documentType": "printed_invoice | handwritten_parchi | thermal_receipt | pdf_bill",
+  "items": [
+    {
+      "originalText": "Raw line text as written on the invoice",
+      "normalizedName": "Clean normalized English/Roman name",
+      "productName": "Same as normalizedName",
+      "productNameUrdu": "Urdu script name if present or standard Urdu equivalent, else empty string",
+      "brand": "Brand name if visible, else empty string",
+      "variant": "Variant if visible (e.g. Tota, Super, Chana, Masoor), else empty string",
+      "packSize": "Pack size if printed (e.g. 100g, 190g, 1L), else empty string",
+      "quantity": 1,
+      "unit": "KG | Gram | MG | Pao | Half KG | Maund | Liter | ML | Piece | Packet | Dozen | Bori | Peti | Box",
+      "unitPrice": null,
+      "lineTotal": null,
+      "category": "Atta / Grains | Daalen / Pulses | Ghee / Cooking Oil | Spices / Masalay | Beverages | Dairy | Snacks | Soaps & Detergents | General Kiryana",
+      "fieldConfidence": {
+        "name": 0.95,
+        "quantity": 0.95,
+        "unit": 0.95,
+        "unitPrice": 0.95,
+        "lineTotal": 0.95
+      },
+      "confidence": 0.95,
+      "warnings": [],
+      "alternatives": []
+    }
+  ],
+  "subtotal": null,
+  "discount": 0,
+  "tax": 0,
+  "grandTotal": null,
+  "notes": "Any visible notes or payment terms"
+}
 `;
+}
 
 const RATE_LIST_PROMPT = `
 You are an expert South Asian / Pakistan Kiryana Store Rate List and Price Bulletin parser.
@@ -91,7 +185,7 @@ Ensure all prices are pure numbers (no "Rs.", "PKR", or commas).
 `;
 
 /**
- * Common helper to invoke Google Gemini Vision models with automatic fallback
+ * Common helper to invoke configured Google Gemini Vision models with availability checks & safe fallback.
  */
 async function callGeminiVision(promptText, imageFiles) {
   const apiKey = process.env.AI_OCR_API_KEY;
@@ -99,20 +193,9 @@ async function callGeminiVision(promptText, imageFiles) {
     throw new Error('AI_OCR_API_KEY is not configured in environment.');
   }
 
-  let configuredModel = process.env.AI_OCR_MODEL;
-  if (!configuredModel || configuredModel.includes('2.5') || configuredModel.includes('3.8')) {
-    configuredModel = 'gemini-3.5-flash-lite';
-  }
-
-  const candidateModels = [
-    'gemini-3.5-flash-lite',
-    configuredModel,
-    'gemini-3.5-flash',
-    'gemini-3.6-flash',
-  ].filter((v, i, a) => a.indexOf(v) === i && !v.includes('2.5'));
+  const candidateModels = getCandidateModels();
 
   const parts = [{ text: promptText }];
-
   for (const file of imageFiles) {
     parts.push({
       inline_data: {
@@ -129,18 +212,37 @@ async function callGeminiVision(promptText, imageFiles) {
     generationConfig: {
       response_mime_type: 'application/json',
       temperature: 0.1,
-      maxOutputTokens: 2500,
+      maxOutputTokens: 8192,
     },
   };
 
   let data = null;
+  let usedModel = null;
   let lastError = null;
+  const customApiUrl = (process.env.AI_OCR_API_URL || '').trim();
 
-  for (const model of candidateModels) {
+  for (let i = 0; i < candidateModels.length; i++) {
+    const model = candidateModels[i];
     try {
-      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 35000);
+      const timeoutMs = i === 0 ? 35000 : 20000;
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+      if (!customApiUrl) {
+        const available = await checkModelAvailability(model, apiKey, controller.signal);
+        if (!available) {
+          clearTimeout(timeoutId);
+          lastError = new Error(`Configured AI OCR model "${model}" is not available.`);
+          continue;
+        }
+      }
+
+      const baseEndpoint =
+        i === 0 && customApiUrl
+          ? customApiUrl
+          : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const separator = baseEndpoint.includes('?') ? '&' : '?';
+      const apiUrl = `${baseEndpoint}${separator}key=${apiKey}`;
 
       const response = await fetch(apiUrl, {
         method: 'POST',
@@ -154,11 +256,13 @@ async function callGeminiVision(promptText, imageFiles) {
         const json = await response.json();
         if (json?.candidates?.[0]?.content?.parts?.[0]?.text) {
           data = json;
+          usedModel = model;
           break;
         }
       } else {
-        const errText = await response.text();
-        lastError = new Error(`Google AI OCR Vision API error (${response.status}): ${errText}`);
+        const errStatus = response.status;
+        await response.text(); // drain body without leaking raw upstream errors/keys
+        lastError = new Error(`AI OCR provider returned status ${errStatus} for model "${model}".`);
       }
     } catch (err) {
       if (err.name === 'AbortError' || err.message?.includes('aborted')) {
@@ -170,7 +274,7 @@ async function callGeminiVision(promptText, imageFiles) {
   }
 
   if (!data) {
-    throw lastError || new Error('AI OCR API did not return readable candidates from any model.');
+    throw lastError || new Error('AI OCR API did not return readable candidates from any configured model.');
   }
 
   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -178,99 +282,128 @@ async function callGeminiVision(promptText, imageFiles) {
     throw new Error('AI OCR API did not return readable text.');
   }
 
+  let parsed;
   try {
-    return JSON.parse(rawText);
-  } catch (err) {
+    parsed = JSON.parse(rawText);
+  } catch {
     const jsonMatch = rawText.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
-      return JSON.parse(jsonMatch[0]);
+      parsed = JSON.parse(jsonMatch[0]);
+    } else {
+      throw new Error('Failed to parse structured JSON from OCR response.');
     }
-    throw new Error('Failed to parse structured JSON from OCR response: ' + rawText.substring(0, 300));
   }
+
+  return { parsed, modelUsed: usedModel || candidateModels[0] };
 }
 
 /**
- * Match a raw item name against an array of existing Product documents
- * Strictly distinguishes variants (e.g. Rice vs Rice Tota)
+ * Match a raw item against an array of existing Product documents.
+ * Delegates to centralized productMatcher for bilingual, variant, brand, and pack-size protection.
  */
-function findBestProductMatch(item, existingProducts) {
-  const itemNameNorm = (item.productName || '').toLowerCase().trim();
-  const itemUrduNorm = (item.productNameUrdu || '').toLowerCase().trim();
-  const itemVariantNorm = (item.variant || '').toLowerCase().trim();
+export function findBestProductMatch(item, existingProducts) {
+  const res = matchProductToCatalog(item, existingProducts);
+  return {
+    product: res.product,
+    score: res.score,
+    status: res.status,
+    candidates: res.candidates,
+    reason: res.reason,
+  };
+}
 
-  let bestMatch = null;
-  let highestScore = 0;
+/**
+ * Validate invoice totals and per-line arithmetic using decimal-safe rounding.
+ * Never silently overwrites extracted invoice totals.
+ */
+export function validateExtractedInvoiceMath(parsedInvoice = {}, enrichedItems = []) {
+  const calculatedSubtotal = roundAmount(
+    enrichedItems.reduce((sum, it) => sum + (Number(it.lineTotal) || 0), 0),
+    2
+  );
+  const discount = roundAmount(Number(parsedInvoice.discount) || 0, 2);
+  const tax = roundAmount(Number(parsedInvoice.tax) || 0, 2);
+  const calculatedGrandTotal = Math.max(0, roundAmount(calculatedSubtotal - discount + tax, 2));
 
-  for (const prod of existingProducts) {
-    const prodNameNorm = (prod.name || '').toLowerCase().trim();
-    const prodUrduNorm = (prod.nameUrdu || '').toLowerCase().trim();
-    const prodVariantNorm = (prod.variant || '').toLowerCase().trim();
+  const extractedSubtotal =
+    parsedInvoice.subtotal !== null && parsedInvoice.subtotal !== undefined && parsedInvoice.subtotal !== ''
+      ? roundAmount(Number(parsedInvoice.subtotal), 2)
+      : null;
+  const extractedGrandTotal =
+    parsedInvoice.grandTotal !== null && parsedInvoice.grandTotal !== undefined && parsedInvoice.grandTotal !== ''
+      ? roundAmount(Number(parsedInvoice.grandTotal), 2)
+      : null;
 
-    // 1. Exact English or Urdu match with variant matching
-    const nameMatches = prodNameNorm === itemNameNorm || (prodUrduNorm && prodUrduNorm === itemUrduNorm);
-    const variantMatches = !itemVariantNorm || prodVariantNorm === itemVariantNorm;
+  const warnings = [];
+  let hasDiscrepancy = false;
+  let discrepancyAmount = 0;
 
-    if (nameMatches && variantMatches) {
-      return { product: prod, score: 1.0 };
+  if (extractedGrandTotal !== null && extractedGrandTotal > 0) {
+    const diff = roundAmount(calculatedGrandTotal - extractedGrandTotal, 2);
+    if (Math.abs(diff) > Math.max(1, extractedGrandTotal * 0.01)) {
+      hasDiscrepancy = true;
+      discrepancyAmount = diff;
+      warnings.push(
+        `Calculated grand total (Rs. ${calculatedGrandTotal.toFixed(2)}) differs from invoice grand total (Rs. ${extractedGrandTotal.toFixed(2)}) by Rs. ${Math.abs(diff).toFixed(2)}.`
+      );
     }
-
-    // 2. High-confidence variant protection: If one has "tota" and the other doesn't, do NOT match!
-    const itemHasTota = itemNameNorm.includes('tota') || itemUrduNorm.includes('ٹوٹا');
-    const prodHasTota = prodNameNorm.includes('tota') || prodUrduNorm.includes('ٹوٹا');
-    if (itemHasTota !== prodHasTota) {
-      continue;
-    }
-
-    // 3. Substring matching
-    if (prodNameNorm === itemNameNorm) {
-      return { product: prod, score: 0.95 };
-    }
-
-    if (prodNameNorm.includes(itemNameNorm) || itemNameNorm.includes(prodNameNorm)) {
-      const score = 0.8;
-      if (score > highestScore) {
-        highestScore = score;
-        bestMatch = prod;
-      }
-    } else {
-      const itemWords = itemNameNorm.split(/\s+/).filter((w) => w.length > 2);
-      const prodWords = prodNameNorm.split(/\s+/).filter((w) => w.length > 2);
-      const matches = itemWords.filter((w) => prodWords.includes(w));
-      if (matches.length > 0) {
-        const score = (matches.length * 2) / (itemWords.length + prodWords.length);
-        if (score > 0.5 && score > highestScore) {
-          highestScore = score;
-          bestMatch = prod;
-        }
-      }
+  } else if (extractedSubtotal !== null && extractedSubtotal > 0) {
+    const diff = roundAmount(calculatedSubtotal - extractedSubtotal, 2);
+    if (Math.abs(diff) > Math.max(1, extractedSubtotal * 0.01)) {
+      hasDiscrepancy = true;
+      discrepancyAmount = diff;
+      warnings.push(
+        `Calculated subtotal (Rs. ${calculatedSubtotal.toFixed(2)}) differs from invoice subtotal (Rs. ${extractedSubtotal.toFixed(2)}).`
+      );
     }
   }
 
-  return { product: bestMatch, score: highestScore };
+  for (const item of enrichedItems) {
+    if (Array.isArray(item.warnings) && item.warnings.length > 0) {
+      hasDiscrepancy = true;
+    }
+  }
+
+  return {
+    calculatedSubtotal,
+    calculatedGrandTotal,
+    extractedSubtotal,
+    extractedGrandTotal,
+    discount,
+    tax,
+    hasDiscrepancy,
+    discrepancyAmount,
+    warnings,
+  };
 }
 
 /**
  * Perform AI OCR on Rate List image buffers
- * Extracts products, units, prices, and matches against existing inventory.
- * @param {Array<{buffer: Buffer, mimeType: string}>} imageFiles
- * @returns {Promise<Object>}
  */
-export async function parseRateListImages(imageFiles) {
-  const parsed = await callGeminiVision(RATE_LIST_PROMPT, imageFiles);
+export async function parseRateListImages(imageFiles, options = {}) {
+  const { shopId = null } = options || {};
+  const { parsed, modelUsed } = await callGeminiVision(RATE_LIST_PROMPT, imageFiles);
 
-  const existingProducts = await Product.find({ isArchived: false }).lean();
+  const filter = { isArchived: { $ne: true }, isMerged: { $ne: true } };
+  if (shopId) filter.shopId = shopId;
+  const existingProducts = await Product.find(filter).lean();
 
   const items = (parsed.items || []).map((item, index) => {
     const rawPrice = Number(item.price) || 0;
     const cleanPrice = Math.round((rawPrice + Number.EPSILON) * 100) / 100;
-    const unitType = item.unitType === 'weight' || item.unitType === 'piece'
-      ? item.unitType
-      : (['kg', 'gram', 'liter'].some(u => (item.unit || '').toLowerCase().includes(u)) ? 'weight' : 'piece');
+    const unitType =
+      item.unitType === 'weight' || item.unitType === 'piece'
+        ? item.unitType
+        : ['kg', 'gram', 'liter'].some((u) => (item.unit || '').toLowerCase().includes(u))
+          ? 'weight'
+          : 'piece';
 
-    const { product: matchedProd, score } = findBestProductMatch(item, existingProducts);
-
-    const isExisting = !!matchedProd && score >= 0.8;
-    const currentPrice = isExisting ? (matchedProd.sellingPrice || matchedProd.pricePerUnit || matchedProd.salePrice || matchedProd.variations?.[0]?.price || 0) : null;
+    const matchRes = matchProductToCatalog(item, existingProducts);
+    const matchedProd = matchRes.product;
+    const isExisting = matchRes.status === 'matched' && !!matchedProd;
+    const currentPrice = isExisting
+      ? matchedProd.sellingPrice || matchedProd.pricePerUnit || matchedProd.salePrice || matchedProd.variations?.[0]?.price || 0
+      : null;
     const priceChanged = isExisting && cleanPrice > 0 && cleanPrice !== currentPrice;
 
     return {
@@ -284,13 +417,18 @@ export async function parseRateListImages(imageFiles) {
       category: item.category || matchedProd?.category || 'General Kiryana',
       confidence: item.confidence || 0.9,
       isExisting,
+      matchStatus: matchRes.status,
       matchedProductId: isExisting ? matchedProd._id : null,
-      matchedDisplayId: isExisting ? (matchedProd.productId || null) : null,
+      matchedDisplayId: isExisting ? matchedProd.productId || null : null,
       matchedProductName: isExisting ? matchedProd.name : null,
       currentPrice,
       priceChanged,
-      status: !isExisting ? 'new' : (priceChanged ? 'price_update' : 'unchanged'),
-      needsReview: cleanPrice <= 0 || !item.productName || (item.confidence && item.confidence < 0.7),
+      status: !isExisting ? 'new' : priceChanged ? 'price_update' : 'unchanged',
+      needsReview:
+        cleanPrice <= 0 ||
+        !item.productName ||
+        matchRes.status === 'ambiguous' ||
+        (item.confidence && item.confidence < 0.7),
     };
   });
 
@@ -298,80 +436,248 @@ export async function parseRateListImages(imageFiles) {
     title: parsed.title || 'Kiryana Rate List',
     effectiveDate: parsed.effectiveDate || new Date().toISOString().split('T')[0],
     scannedAt: new Date().toISOString(),
+    modelUsed,
     totalExtracted: items.length,
-    newCount: items.filter(it => it.status === 'new').length,
-    updateCount: items.filter(it => it.status === 'price_update').length,
-    unchangedCount: items.filter(it => it.status === 'unchanged').length,
+    newCount: items.filter((it) => it.status === 'new').length,
+    updateCount: items.filter((it) => it.status === 'price_update').length,
+    unchangedCount: items.filter((it) => it.status === 'unchanged').length,
     items,
   };
 }
 
 /**
- * Perform AI OCR on receipt/invoice image buffers and automatically apply Rate List pricing
- * @param {Array<{buffer: Buffer, mimeType: string}>} imageFiles
- * @returns {Promise<Object>}
+ * Enrich extracted invoice line items against existing inventory without polluting purchase costs
+ * with retail selling prices, preserving ambiguous matches for human review, and validating math.
  */
-export async function parseInvoiceImages(imageFiles) {
-  const parsedInvoice = await callGeminiVision(INVOICE_PROMPT, imageFiles);
+export function enrichParsedInvoiceItems(rawItems = [], existingProducts = [], options = {}) {
+  const { mode = 'purchase' } = options || {};
 
-  const existingProducts = await Product.find({ isArchived: false }).lean();
+  return (rawItems || []).map((item, index) => {
+    const matchRes = matchProductToCatalog(
+      {
+        ...item,
+        productName: item.normalizedName || item.productName || item.originalText || '',
+      },
+      existingProducts
+    );
+    const bestMatch = matchRes.status === 'matched' ? matchRes.product : null;
 
-  const enrichedItems = (parsedInvoice.items || []).map((item, index) => {
-    const { product: bestMatch } = findBestProductMatch(item, existingProducts);
-    const quantity = Number(item.quantity) || 1;
-    const unit = item.unit || bestMatch?.unit || 'KG';
-    const rateListPrice = bestMatch ? (bestMatch.sellingPrice || bestMatch.pricePerUnit || bestMatch.salePrice || bestMatch.variations?.[0]?.price || 0) : 0;
+    const rawQty = item.quantity === null || item.quantity === undefined || item.quantity === '' ? null : Number(item.quantity);
+    const isQuantityMissing = rawQty === null || !Number.isFinite(rawQty) || rawQty <= 0;
+    const quantity = isQuantityMissing ? 1 : rawQty;
 
-    let unitPrice = Number(item.unitPrice) || 0;
-    let isRateListPriceApplied = false;
+    const rawUnit = String(item.unit || bestMatch?.unit || 'KG').trim();
+    const normalizedUnit = normalizeUnitName(rawUnit) || rawUnit;
+    const rateListPrice = bestMatch
+      ? bestMatch.sellingPrice || bestMatch.pricePerUnit || bestMatch.salePrice || bestMatch.variations?.[0]?.price || 0
+      : 0;
 
-    if (unitPrice <= 0 && rateListPrice > 0) {
-      unitPrice = rateListPrice;
-      isRateListPriceApplied = true;
+    const normalizedName = (item.normalizedName || item.productName || item.originalText || `Item #${index + 1}`).trim();
+    const originalText = (item.originalText || item.productName || normalizedName).trim();
+
+    if (mode === 'sale_parchi') {
+      let unitPrice = Number(item.unitPrice) || 0;
+      let isRateListPriceApplied = false;
+
+      if (unitPrice <= 0 && rateListPrice > 0) {
+        unitPrice = rateListPrice;
+        isRateListPriceApplied = true;
+      }
+
+      const unitType = bestMatch ? getProductUnitType(bestMatch) : null;
+      const calculated = calculateLinePrice({
+        pricePerUnit: unitPrice > 0 ? unitPrice : rateListPrice,
+        quantity,
+        unit: normalizedUnit,
+        unitType,
+        baseUnit: bestMatch?.unit || null,
+      });
+
+      const lineTotal =
+        Number(item.lineTotal) > 0 && !isRateListPriceApplied
+          ? Number(item.lineTotal)
+          : calculated.lineTotal;
+
+      return {
+        tempId: `item-${index}-${Date.now()}`,
+        originalText,
+        normalizedName,
+        productName: normalizedName,
+        productNameUrdu: item.productNameUrdu || '',
+        brand: item.brand || bestMatch?.brand || '',
+        variant: item.variant || bestMatch?.variant || '',
+        packSize: item.packSize || bestMatch?.packSize || '',
+        quantity,
+        unit: normalizedUnit,
+        originalQuantity: quantity,
+        originalUnit: rawUnit,
+        unitPrice: unitPrice > 0 ? unitPrice : rateListPrice,
+        rateListPrice,
+        isRateListPriceApplied,
+        lineTotal,
+        multiplier: 1,
+        category: item.category || bestMatch?.category || 'General Kiryana',
+        confidence: item.confidence || 0.9,
+        fieldConfidence: item.fieldConfidence || {},
+        warnings: Array.isArray(item.warnings) ? [...item.warnings] : [],
+        alternatives: Array.isArray(item.alternatives) ? item.alternatives : [],
+        matchStatus: matchRes.status,
+        matchedProductId: bestMatch ? bestMatch._id : null,
+        matchedDisplayId: bestMatch ? bestMatch.productId : null,
+        matchedProductName: bestMatch ? bestMatch.name : null,
+        matchedProductUnit: bestMatch ? bestMatch.unit : null,
+        matchedProductVariations: bestMatch ? bestMatch.variations || [] : [],
+        matchedProductStock: bestMatch ? bestMatch.currentStock : null,
+        isMatch: !!bestMatch,
+        needsReview: !bestMatch || matchRes.status === 'ambiguous' || (item.confidence && item.confidence < 0.75),
+      };
     }
 
-    const unitType = bestMatch ? getProductUnitType(bestMatch) : null;
-    const calculated = calculateLinePrice({
-      pricePerUnit: unitPrice > 0 ? unitPrice : rateListPrice,
+    // PURCHASE MODE: Never substitute retail sellingPrice as purchase cost!
+    const reconciled = reconcileExtractedTransactionRate({
       quantity,
-      unit,
-      unitType,
+      unit: normalizedUnit,
+      extractedUnitPrice: item.unitPrice,
+      extractedLineTotal: item.lineTotal,
     });
 
-    const lineTotal = Number(item.lineTotal) > 0 && !isRateListPriceApplied
-      ? Number(item.lineTotal)
-      : calculated.lineTotal;
+    const isPriceUnresolved = reconciled.unitPrice === null || reconciled.unitPrice <= 0;
+    const itemWarnings = Array.isArray(item.warnings) ? [...item.warnings] : [];
+    if (isQuantityMissing) {
+      itemWarnings.push('Quantity was missing or unreadable on the invoice; verify before confirming.');
+    }
+    if (isPriceUnresolved) {
+      itemWarnings.push('Purchase rate was missing or unreadable; enter actual invoice rate.');
+    }
+    if (
+      !isPriceUnresolved &&
+      Number(item.lineTotal) > 0 &&
+      Math.abs(reconciled.lineTotal - Number(item.lineTotal)) > Math.max(1, Number(item.lineTotal) * 0.02)
+    ) {
+      itemWarnings.push(
+        `Extracted line total (Rs. ${item.lineTotal}) differs from Qty × Rate (Rs. ${reconciled.lineTotal}).`
+      );
+    }
+
+    const conversion = bestMatch
+      ? resolveUnitConversion({
+          quantity,
+          invoiceUnit: normalizedUnit,
+          targetBaseUnit: bestMatch.unit,
+          productVariations: bestMatch.variations || [],
+        })
+      : resolveNewProductConversion({
+          quantity,
+          invoiceUnit: normalizedUnit,
+        });
+
+    const needsConversionConfirmation = !conversion.ok;
+    const needsProductSelection = matchRes.status === 'ambiguous';
 
     return {
       tempId: `item-${index}-${Date.now()}`,
-      productName: item.productName || `Item #${index + 1}`,
+      originalText,
+      normalizedName,
+      productName: normalizedName,
       productNameUrdu: item.productNameUrdu || '',
+      brand: item.brand || bestMatch?.brand || '',
+      variant: item.variant || bestMatch?.variant || '',
+      packSize: item.packSize || bestMatch?.packSize || '',
       quantity,
-      unit,
-      unitPrice: unitPrice > 0 ? unitPrice : rateListPrice,
-      rateListPrice,
-      isRateListPriceApplied,
-      lineTotal,
-      multiplier: Number(item.multiplier) || 1.0,
+      unit: normalizedUnit,
+      originalQuantity: quantity,
+      originalUnit: rawUnit,
+      unitPrice: isPriceUnresolved ? null : reconciled.unitPrice,
+      extractedUnitPrice: item.unitPrice ?? null,
+      extractedLineTotal: item.lineTotal ?? null,
+      lineTotal: reconciled.lineTotal,
+      rateListPrice, // Reference only
+      isRateListPriceApplied: false,
+      isPriceUnresolved,
+      isQuantityMissing,
+      priceConfirmed: !isPriceUnresolved,
+      isDerivedFromLineTotal: reconciled.isDerivedFromLineTotal,
+      rateNormalizedFromBaseUnit: reconciled.rateNormalizedFromBaseUnit,
+      multiplier: conversion.ok ? conversion.multiplier : null,
+      baseUnit: conversion.baseUnit || bestMatch?.unit || '',
+      baseQuantity: conversion.ok ? conversion.baseQuantity : null,
+      conversionFactor: conversion.ok ? conversion.multiplier : null,
+      conversionConfirmed: conversion.ok,
+      needsConversionConfirmation,
+      conversionMessage: conversion.ok ? '' : conversion.message,
       category: item.category || bestMatch?.category || 'General Kiryana',
-      confidence: item.confidence || 0.9,
+      confidence: Number(item.confidence) || 0.9,
+      fieldConfidence: item.fieldConfidence || {},
+      warnings: itemWarnings,
+      alternatives: Array.isArray(item.alternatives) ? item.alternatives : [],
+      matchStatus: matchRes.status,
+      needsProductSelection,
+      candidateMatches: (matchRes.candidates || []).map((c) => ({
+        _id: c.product._id,
+        productId: c.product.productId,
+        name: c.product.name,
+        nameUrdu: c.product.nameUrdu || '',
+        brand: c.product.brand || '',
+        variant: c.product.variant || '',
+        packSize: c.product.packSize || '',
+        unit: c.product.unit,
+        currentStock: c.product.currentStock,
+        score: c.score,
+        reason: c.reason,
+      })),
       matchedProductId: bestMatch ? bestMatch._id : null,
       matchedDisplayId: bestMatch ? bestMatch.productId : null,
       matchedProductName: bestMatch ? bestMatch.name : null,
+      matchedProductUnit: bestMatch ? bestMatch.unit : null,
+      matchedProductVariations: bestMatch ? bestMatch.variations || [] : [],
       matchedProductStock: bestMatch ? bestMatch.currentStock : null,
       isMatch: !!bestMatch,
-      needsReview: !bestMatch || (item.confidence && item.confidence < 0.75),
+      needsReview:
+        !bestMatch ||
+        needsProductSelection ||
+        isPriceUnresolved ||
+        isQuantityMissing ||
+        needsConversionConfirmation ||
+        itemWarnings.length > 0 ||
+        (item.confidence && item.confidence < 0.75),
     };
   });
+}
+
+/**
+ * Perform AI OCR on receipt/invoice image/PDF buffers
+ * @param {Array<{buffer: Buffer, mimeType: string}>} imageFiles
+ * @param {{ mode?: 'purchase' | 'sale_parchi', shopId?: string | null }} [options]
+ * @returns {Promise<Object>}
+ */
+export async function parseInvoiceImages(imageFiles, options = {}) {
+  const { mode = 'purchase', shopId = null } = options || {};
+
+  const filter = { isArchived: { $ne: true }, isMerged: { $ne: true } };
+  if (shopId) filter.shopId = shopId;
+  const existingProducts = await Product.find(filter).lean();
+
+  const digest = buildCatalogDigest(existingProducts);
+  const prompt = buildInvoicePrompt(digest);
+  const { parsed: parsedInvoice, modelUsed } = await callGeminiVision(prompt, imageFiles);
+
+  const enrichedItems = enrichParsedInvoiceItems(parsedInvoice.items || [], existingProducts, { mode });
+  const validation = validateExtractedInvoiceMath(parsedInvoice, enrichedItems);
 
   return {
     supplierName: parsedInvoice.supplierName || 'General Supplier',
     invoiceNumber: parsedInvoice.invoiceNumber || `INV-${Date.now().toString().slice(-6)}`,
     invoiceDate: parsedInvoice.invoiceDate || new Date().toISOString().split('T')[0],
-    subtotal: enrichedItems.reduce((acc, it) => acc + (it.lineTotal || 0), 0),
-    discount: Number(parsedInvoice.discount) || 0,
-    tax: Number(parsedInvoice.tax) || 0,
-    grandTotal: enrichedItems.reduce((acc, it) => acc + (it.lineTotal || 0), 0),
+    language: parsedInvoice.language || 'mixed',
+    documentType: parsedInvoice.documentType || 'invoice',
+    modelUsed,
+    subtotal: validation.calculatedSubtotal,
+    discount: validation.discount,
+    tax: validation.tax,
+    grandTotal: validation.calculatedGrandTotal,
+    extractedSubtotal: validation.extractedSubtotal,
+    extractedGrandTotal: validation.extractedGrandTotal,
+    validation,
     notes: parsedInvoice.notes || '',
     items: enrichedItems,
   };

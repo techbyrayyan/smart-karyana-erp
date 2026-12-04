@@ -2,6 +2,12 @@ import mongoose from 'mongoose';
 
 const categorySchema = new mongoose.Schema(
   {
+    shopId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'ShopProfile',
+      default: null,
+      index: true,
+    },
     name: {
       type: String,
       required: true,
@@ -20,8 +26,6 @@ const categorySchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
-
-categorySchema.index({ name: 1 }, { unique: true });
 
 const Category = mongoose.models.Category || mongoose.model('Category', categorySchema);
 export default Category;

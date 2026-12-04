@@ -14,6 +14,9 @@ export async function GET(request, { params }) {
     if (!purchase) {
       return NextResponse.json({ success: false, message: 'Purchase not found' }, { status: 404 });
     }
+    if (auth.user?.shopId && purchase.shopId && String(purchase.shopId) !== String(auth.user.shopId)) {
+      return NextResponse.json({ success: false, message: 'Forbidden: cross-shop access denied' }, { status: 403 });
+    }
     return NextResponse.json({ success: true, purchase });
   } catch (error) {
     return NextResponse.json({ success: false, message: error.message }, { status: 500 });
