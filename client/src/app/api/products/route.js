@@ -48,7 +48,7 @@ export async function GET(request) {
       query.currentStock = { $gt: 0 };
     }
 
-    const rawProducts = await Product.find(query).sort({ updatedAt: -1 }).lean();
+    const rawProducts = await Product.find(query).select('-priceHistory').sort({ updatedAt: -1 }).lean();
     const products = rawProducts.map((p) => ({
       ...p,
       sellingPrice: p.sellingPrice || p.pricePerUnit || p.salePrice || (p.variations?.[0]?.price) || 0,
@@ -106,7 +106,9 @@ export async function POST(request) {
     if (!forceCreateNew) {
       const catalogFilter = { isArchived: { $ne: true }, isMerged: { $ne: true } };
       if (shopId) catalogFilter.shopId = shopId;
-      const existingCatalog = await Product.find(catalogFilter).lean();
+      const existingCatalog = await Product.find(catalogFilter)
+        .select('_id productId name nameUrdu brand variant packSize unit unitType sellingPrice pricePerUnit salePrice currentStock minStockAlert stockStatus variations category shopId')
+        .lean();
 
       const matchRes = matchProductToCatalog(
         {
@@ -190,21 +192,23 @@ export async function POST(request) {
           }
           if (nameUrdu && !existingDoc.nameUrdu) existingDoc.nameUrdu = String(nameUrdu).trim();
 
-          await existingDoc.save();
-
+          const postUpdateWrites = [existingDoc.save()];
           if (addedStock > 0) {
-            await StockMovement.create({
-              product: existingDoc._id,
-              productName: existingDoc.name,
-              shopId: existingDoc.shopId || shopId,
-              type: 'purchase',
-              quantityChange: addedStock,
-              baseUnit: existingDoc.unit,
-              previousStock,
-              newStock: nextStock,
-              notes: `Stock added via Add Product (${incomingQty} ${cleanUnit})`,
-            });
+            postUpdateWrites.push(
+              StockMovement.create({
+                product: existingDoc._id,
+                productName: existingDoc.name,
+                shopId: existingDoc.shopId || shopId,
+                type: 'purchase',
+                quantityChange: addedStock,
+                baseUnit: existingDoc.unit,
+                previousStock,
+                newStock: nextStock,
+                notes: `Stock added via Add Product (${incomingQty} ${cleanUnit})`,
+              })
+            );
           }
+          await Promise.all(postUpdateWrites);
 
           return NextResponse.json(
             {
@@ -234,23 +238,22 @@ export async function POST(request) {
 
     const trimmedCategory = (category || 'General Kiryana').trim();
 
-    // Auto-register category if not present
-    if (trimmedCategory) {
-      try {
-        const catFilter = { name: { $regex: new RegExp(`^${trimmedCategory.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i') } };
-        if (shopId) catFilter.shopId = shopId;
-        await Category.findOneAndUpdate(
-          catFilter,
+    // Auto-register category & fetch next sequential Product ID in parallel
+    const categoryTask = trimmedCategory
+      ? Category.findOneAndUpdate(
+          {
+            name: { $regex: new RegExp(`^${trimmedCategory.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')}$`, 'i') },
+            ...(shopId ? { shopId } : {}),
+          },
           { $setOnInsert: { name: trimmedCategory, ...(shopId ? { shopId } : {}) } },
           { upsert: true }
-        );
-      } catch (catErr) {
-        // non-blocking
-      }
-    }
+        ).catch(() => null)
+      : Promise.resolve();
 
-    // Assign atomic sequential Product ID
-    const nextProductId = await getNextSequenceValue('productId', { shopId });
+    const [, nextProductId] = await Promise.all([
+      categoryTask,
+      getNextSequenceValue('productId', { shopId }),
+    ]);
     const cleanName = name.trim();
     const inferredBrand = (brand || extractBrand(`${cleanName} ${variant || ''}`)).trim();
     const inferredPackSize = (packSize || extractPackSize(`${cleanName} ${variant || ''}`)).trim();

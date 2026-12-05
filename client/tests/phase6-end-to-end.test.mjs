@@ -47,7 +47,7 @@ import ExtractionFeedback from '../src/models/ExtractionFeedback.js';
 
 import { matchProductToCatalog } from '../src/lib/productMatcher.js';
 import { calculateLinePrice, convertToMilliliters } from '../src/lib/pricingCalculator.js';
-import { resolveUnitConversion } from '../src/lib/unitConverter.js';
+import { normalizeUnitName, resolveUnitConversion } from '../src/lib/unitConverter.js';
 import { validateFileMagicBytes } from '../src/lib/imagePreprocess.js';
 import {
   confirmPurchaseTransaction,
@@ -251,6 +251,36 @@ function createFullHarness() {
         out.push(wrapDoc(Model, obj, col, opts?.session));
       }
       return Array.isArray(docs) ? out : out[0];
+    };
+
+    Model.insertMany = async (docs, opts = {}) => Model.create(docs, opts);
+
+    Model.bulkWrite = async (ops = [], opts = {}) => {
+      const targetDb = store(opts?.session);
+      let modified = 0;
+      for (const op of ops) {
+        if (op?.updateOne) {
+          const { filter = {}, update = {} } = op.updateOne;
+          const d = targetDb[col].find((item) => matches(item, filter));
+          if (d) {
+            if (update.$set) {
+              for (const [k, v] of Object.entries(update.$set)) d[k] = clone(v);
+            }
+            if (update.$inc) {
+              for (const [k, v] of Object.entries(update.$inc)) d[k] = (Number(d[k]) || 0) + Number(v);
+            }
+            if (update.$push) {
+              for (const [k, v] of Object.entries(update.$push)) {
+                if (!Array.isArray(d[k])) d[k] = [];
+                d[k].push(clone(v));
+              }
+            }
+            d.updatedAt = new Date();
+            modified++;
+          }
+        }
+      }
+      return { modifiedCount: modified };
     };
 
     Model.updateMany = async (filter, update, opts = {}) => {
@@ -1098,4 +1128,162 @@ test('Product PUT /api/products/[id] updates daal masoor without 500 error & han
   assert.equal(enrichedParchi[2].lineTotal, 160);
   assert.equal(String(enrichedParchi[3].matchedProductId), String(attaId), 'Atta matched');
   assert.equal(enrichedParchi[3].lineTotal, 300);
+});
+
+test('Phase 16: Half Pao, Three Pao, Dozen single-piece rate derivation, rupee-amount orders & zero-hallucination blank slot', async () => {
+  // 1. All Urdu / Kiryana units normalize & calculate exact weights/counts
+  assert.equal(normalizeUnitName('آدھا پاؤ'), 'Half Pao');
+  assert.equal(normalizeUnitName('1/2 پاؤ'), 'Half Pao');
+  assert.equal(normalizeUnitName('تین پاؤ'), 'Three Pao');
+  assert.equal(normalizeUnitName('3/4 کلو'), 'Three Pao');
+  assert.equal(normalizeUnitName('آدھا درجن'), 'Half Dozen');
+  assert.equal(normalizeUnitName('روپے'), 'Rs. Amount');
+
+  const halfPaoCalc = calculateLinePrice({ pricePerUnit: 800, quantity: 1, unit: 'Half Pao', baseUnit: 'KG' });
+  assert.equal(halfPaoCalc.grams, 125);
+  assert.equal(halfPaoCalc.lineTotal, 100); // 125g / 1000 * 800
+
+  const threePaoCalc = calculateLinePrice({ pricePerUnit: 400, quantity: 1, unit: 'Three Pao', baseUnit: 'KG' });
+  assert.equal(threePaoCalc.grams, 750);
+  assert.equal(threePaoCalc.lineTotal, 300); // 750g / 1000 * 400
+
+  // 2. Dozen math: derive 1-piece rate from Dozen rate, multiply by actual pieces
+  // Rs. 360 / Dozen => 1 Piece = Rs. 30
+  const halfDozenFromDozenRate = calculateLinePrice({
+    pricePerUnit: 360,
+    quantity: 1,
+    unit: 'Half Dozen',
+    rateUnit: 'Dozen',
+  });
+  assert.equal(halfDozenFromDozenRate.perPieceRate, 30);
+  assert.equal(halfDozenFromDozenRate.totalPieces, 6);
+  assert.equal(halfDozenFromDozenRate.lineTotal, 180);
+
+  const sixPiecesFromDozenRate = calculateLinePrice({
+    pricePerUnit: 360,
+    quantity: 6,
+    unit: 'Piece',
+    rateUnit: 'Dozen',
+  });
+  assert.equal(sixPiecesFromDozenRate.perPieceRate, 30);
+  assert.equal(sixPiecesFromDozenRate.lineTotal, 180);
+
+  const twoDozenFromDozenRate = calculateLinePrice({
+    pricePerUnit: 360,
+    quantity: 2,
+    unit: 'Dozen',
+    rateUnit: 'Dozen',
+  });
+  assert.equal(twoDozenFromDozenRate.totalPieces, 24);
+  assert.equal(twoDozenFromDozenRate.perPieceRate, 30);
+  assert.equal(twoDozenFromDozenRate.lineTotal, 720);
+
+  // When shop stocks by Piece (Rs. 120 / Piece) and customer orders 2 Dozen => 24 pcs * 120 = 2880
+  const twoDozenFromPieceRate = calculateLinePrice({
+    pricePerUnit: 120,
+    quantity: 2,
+    unit: 'Dozen',
+    rateUnit: 'Piece',
+  });
+  assert.equal(twoDozenFromPieceRate.totalPieces, 24);
+  assert.equal(twoDozenFromPieceRate.perPieceRate, 120);
+  assert.equal(twoDozenFromPieceRate.lineTotal, 2880);
+
+  // 3. Pakistani rupee-amount Kiryana order ("150 ثابت گرم مصالحہ", "200 روپے کالی مرچیں")
+  const amountOrderCalc = calculateLinePrice({
+    pricePerUnit: 150,
+    quantity: 1,
+    unit: 'Rs. Amount',
+  });
+  assert.equal(amountOrderCalc.lineTotal, 150);
+  assert.equal(amountOrderCalc.dimension, 'amount');
+
+  // 4. AI Parchi Enrichment:
+  // - Keeps exact lineIndex blank slot when handwriting is unreadable (no hallucinated English substitute)
+  // - Blocks ungrounded hallucinated lineTotal (e.g., 1752 when unitPrice === null)
+  // - Resolves rupee-amount orders & Dozen rates cleanly
+  const luxId = new mongoose.Types.ObjectId();
+  const eggsId = new mongoose.Types.ObjectId();
+  const shopId = new mongoose.Types.ObjectId();
+  const catalog = [
+    { _id: luxId, productId: 201, shopId, name: 'Lux Sabun', nameUrdu: 'لکس صابن', unit: 'Piece', sellingPrice: 0, currentStock: 24, isArchived: false, isMerged: false },
+    { _id: eggsId, productId: 202, shopId, name: 'Anda', nameUrdu: 'انڈے', unit: 'Dozen', sellingPrice: 360, currentStock: 10, isArchived: false, isMerged: false },
+  ];
+
+  const enriched = enrichParsedInvoiceItems(
+    [
+      {
+        lineNumber: 1,
+        rawUrduTranscript: '150 ثابت گرم مصالحہ',
+        isLineReadable: true,
+        normalizedName: 'Sabit Garam Masala',
+        productNameUrdu: 'ثابت گرم مصالحہ',
+        isAmountOrder: true,
+        requestedAmount: 150,
+        quantity: 1,
+        unit: 'Rs. Amount',
+        unitPrice: 150,
+      },
+      {
+        lineNumber: 2,
+        rawUrduTranscript: '',
+        isLineReadable: false,
+        unreadableReason: 'Line #2 handwriting smudged / illegible',
+        normalizedName: null,
+        productName: null,
+        productNameUrdu: null,
+        quantity: null,
+        unit: null,
+        unitPrice: null,
+        lineTotal: 999,
+      },
+      {
+        lineNumber: 3,
+        rawUrduTranscript: '12 پیس لکس صابن',
+        isLineReadable: true,
+        normalizedName: 'Lux Sabun',
+        productNameUrdu: 'لکس صابن',
+        quantity: 12,
+        unit: 'Piece',
+        unitPrice: null,
+        lineTotal: 1752, // Must NEVER leak into result when unitPrice is 0/null!
+      },
+      {
+        lineNumber: 4,
+        rawUrduTranscript: 'آدھا درجن انڈے',
+        isLineReadable: true,
+        normalizedName: 'Anda',
+        productNameUrdu: 'انڈے',
+        quantity: 1,
+        unit: 'Half Dozen',
+        unitPrice: null,
+      },
+    ],
+    catalog,
+    { mode: 'sale_parchi' }
+  );
+
+  // Line 1: Rupee amount order
+  assert.equal(enriched[0].lineIndex, 1);
+  assert.equal(enriched[0].unit, 'Rs. Amount');
+  assert.equal(enriched[0].lineTotal, 150);
+
+  // Line 2: Empty unreadable slot preserved at lineIndex 2 without hallucination
+  assert.equal(enriched[1].lineIndex, 2);
+  assert.equal(enriched[1].isUnreadable, true);
+  assert.equal(enriched[1].productName, '');
+  assert.equal(enriched[1].unitPrice, 0);
+  assert.equal(enriched[1].lineTotal, 0);
+  assert.equal(enriched[1].matchStatus, 'unreadable');
+
+  // Line 3: No price => lineTotal MUST be 0 (never hallucinated 1752)
+  assert.equal(enriched[2].lineIndex, 3);
+  assert.equal(enriched[2].unitPrice, 0);
+  assert.equal(enriched[2].lineTotal, 0);
+
+  // Line 4: Half Dozen eggs priced via Dozen rate 360 (1 pc = 30 => 6 pcs = 180)
+  assert.equal(enriched[3].lineIndex, 4);
+  assert.equal(enriched[3].perPieceRate, 30);
+  assert.equal(enriched[3].totalPieces, 6);
+  assert.equal(enriched[3].lineTotal, 180);
 });

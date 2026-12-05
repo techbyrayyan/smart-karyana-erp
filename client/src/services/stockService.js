@@ -77,18 +77,33 @@ export async function deductSaleStock(saleItems, saleId, notes = 'Customer Sale'
   const { session = null, authUser = null } = options || {};
   const profileQuery = authUser?.shopId ? ShopProfile.findOne({ shopId: authUser.shopId }) : ShopProfile.findOne();
   if (session) profileQuery.session(session);
-  const profile = await profileQuery;
+  const profile = await profileQuery.lean();
 
   // Respect ShopProfile setting (schema defaults to false; never allow negative stock silently)
   const allowNegative = profile?.allowNegativeStock === true;
 
-  const movements = [];
+  const uniqueProductIds = [
+    ...new Set(
+      saleItems
+        .map((it) => (it.product?._id || it.product ? String(it.product?._id || it.product) : null))
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+    ),
+  ];
+
+  if (uniqueProductIds.length === 0) return [];
+
+  const prodBatchQuery = Product.find({ _id: { $in: uniqueProductIds } }).select('-priceHistory');
+  if (session) prodBatchQuery.session(session);
+  const prodDocs = await prodBatchQuery.lean();
+  const productMap = new Map(prodDocs.map((p) => [String(p._id), { ...p }]));
+
+  const movementsToInsert = [];
+  const dirtyProductIds = new Set();
 
   for (const item of saleItems) {
     if (!item.product) continue;
-    const prodQuery = Product.findById(item.product);
-    if (session) prodQuery.session(session);
-    const product = await prodQuery;
+    const pid = String(item.product?._id || item.product);
+    const product = productMap.get(pid);
     if (!product) continue;
 
     verifyProductContext(product, authUser);
@@ -99,7 +114,7 @@ export async function deductSaleStock(saleItems, saleId, notes = 'Customer Sale'
     if (!allowNegative && product.currentStock < baseQuantityDeduction) {
       throw new PurchaseValidationError(
         `Insufficient stock for "${product.name}". Available: ${product.currentStock} ${product.unit}, Requested: ${baseQuantityDeduction} ${product.unit}.`,
-        { statusCode: 400, reason: 'INSUFFICIENT_STOCK', productId: String(product._id) }
+        { statusCode: 400, reason: 'INSUFFICIENT_STOCK', productId: pid }
       );
     }
 
@@ -109,31 +124,46 @@ export async function deductSaleStock(saleItems, saleId, notes = 'Customer Sale'
 
     product.currentStock = newStock;
     product.stockStatus = computeStockStatus(product);
-    await product.save(session ? { session } : undefined);
+    dirtyProductIds.add(pid);
 
-    const [movement] = await StockMovement.create(
-      [
-        {
-          product: product._id,
-          productName: product.name,
-          shopId: product.shopId || authUser?.shopId || null,
-          type: 'sale',
-          quantityChange: -baseQuantityDeduction,
-          baseUnit: product.unit,
-          previousStock,
-          newStock,
-          referenceId: String(saleId),
-          referenceModel: 'Sale',
-          notes: `${notes} (${item.variationName || item.unit}: ${item.quantity})`,
-        },
-      ],
-      session ? { session } : undefined
-    );
-
-    movements.push(movement);
+    movementsToInsert.push({
+      product: product._id,
+      productName: product.name,
+      shopId: product.shopId || authUser?.shopId || null,
+      type: 'sale',
+      quantityChange: -baseQuantityDeduction,
+      baseUnit: product.unit,
+      previousStock,
+      newStock,
+      referenceId: String(saleId),
+      referenceModel: 'Sale',
+      notes: `${notes} (${item.variationName || item.unit}: ${item.quantity})`,
+    });
   }
 
-  return movements;
+  if (dirtyProductIds.size > 0) {
+    const bulkUpdates = [...dirtyProductIds].map((pid) => {
+      const prod = productMap.get(pid);
+      return {
+        updateOne: {
+          filter: { _id: prod._id },
+          update: {
+            $set: {
+              currentStock: prod.currentStock,
+              stockStatus: prod.stockStatus,
+            },
+          },
+        },
+      };
+    });
+    await Product.bulkWrite(bulkUpdates, session ? { session } : undefined);
+  }
+
+  if (movementsToInsert.length > 0) {
+    return StockMovement.insertMany(movementsToInsert, session ? { session } : undefined);
+  }
+
+  return [];
 }
 
 async function loadActiveCatalog(session = null, authUser = null) {
@@ -141,7 +171,7 @@ async function loadActiveCatalog(session = null, authUser = null) {
   if (authUser?.shopId) {
     filter.shopId = authUser.shopId;
   }
-  const q = Product.find(filter);
+  const q = Product.find(filter).select('-priceHistory');
   if (session) q.session(session);
   return q.lean();
 }

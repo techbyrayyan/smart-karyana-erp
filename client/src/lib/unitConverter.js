@@ -38,16 +38,57 @@ const UNIT_ALIASES = {
   pav: 'Pao',
   'پاؤ': 'Pao',
   'پاو': 'Pao',
+  '1/4 kg': 'Pao',
+  '1/4 kilo': 'Pao',
+  '250g': 'Pao',
+  '250 g': 'Pao',
+  '250 gram': 'Pao',
+
+  'half pao': 'Half Pao',
+  'half-pao': 'Half Pao',
+  '1/2 pao': 'Half Pao',
+  '1/2 paao': 'Half Pao',
+  '1/2 pav': 'Half Pao',
+  'adha pao': 'Half Pao',
+  'aadha pao': 'Half Pao',
+  'adha paao': 'Half Pao',
+  'aadha paao': 'Half Pao',
+  '125g': 'Half Pao',
+  '125 g': 'Half Pao',
+  '125 gram': 'Half Pao',
+  'آدھا پاؤ': 'Half Pao',
+  'آدھا پاو': 'Half Pao',
+  '1/2 پاؤ': 'Half Pao',
+  '1/2 پاو': 'Half Pao',
+
+  'three pao': 'Three Pao',
+  '3 pao': 'Three Pao',
+  '3 paao': 'Three Pao',
+  '3 pav': 'Three Pao',
+  'teen pao': 'Three Pao',
+  '3/4 kg': 'Three Pao',
+  '3/4 kilo': 'Three Pao',
+  '750g': 'Three Pao',
+  '750 g': 'Three Pao',
+  '750 gram': 'Three Pao',
+  'تین پاؤ': 'Three Pao',
+  'تین پاو': 'Three Pao',
+  '3 پاؤ': 'Three Pao',
+  '3 پاو': 'Three Pao',
+  '3/4 کلو': 'Three Pao',
 
   'half kg': 'Half KG',
   'half kilo': 'Half KG',
   'half-kg': 'Half KG',
+  '1/2 kg': 'Half KG',
+  '1/2 kilo': 'Half KG',
   'adha kilo': 'Half KG',
   'aadha kilo': 'Half KG',
   '500g': 'Half KG',
   '500 g': 'Half KG',
   '500 gram': 'Half KG',
   'آدھا کلو': 'Half KG',
+  '1/2 کلو': 'Half KG',
 
   maund: 'Maund',
   maunds: 'Maund',
@@ -97,6 +138,22 @@ const UNIT_ALIASES = {
   dozen: 'Dozen',
   dozens: 'Dozen',
   'درجن': 'Dozen',
+  'half dozen': 'Half Dozen',
+  'half-dozen': 'Half Dozen',
+  '1/2 dozen': 'Half Dozen',
+  'adha dozen': 'Half Dozen',
+  'aadha dozen': 'Half Dozen',
+  'آدھا درجن': 'Half Dozen',
+  '1/2 درجن': 'Half Dozen',
+  rs: 'Rs. Amount',
+  rupee: 'Rs. Amount',
+  rupees: 'Rs. Amount',
+  pkr: 'Rs. Amount',
+  amount: 'Rs. Amount',
+  'rs amount': 'Rs. Amount',
+  'rs. amount': 'Rs. Amount',
+  'روپے': 'Rs. Amount',
+  'روپیہ': 'Rs. Amount',
 
   // Variable Containers (NO universal factor assumed!)
   bori: 'Bori',
@@ -128,8 +185,10 @@ const MASS_TO_GRAMS = {
   KG: 1000,
   Gram: 1,
   MG: 0.001,
+  'Half Pao': 125,
   Pao: 250,
   'Half KG': 500,
+  'Three Pao': 750,
   Maund: 40000, // Standard Pakistani mandi maund = 40 KG (overridable by product variation)
 };
 
@@ -140,6 +199,7 @@ const VOLUME_TO_ML = {
 
 const COUNT_TO_PIECES = {
   Piece: 1,
+  'Half Dozen': 6,
   Dozen: 12,
 };
 
@@ -209,6 +269,7 @@ export function getUnitDimension(unit) {
   if (VOLUME_TO_ML[norm] !== undefined) return 'volume';
   if (COUNT_TO_PIECES[norm] !== undefined) return 'count';
   if (norm === 'Packet') return 'packet';
+  if (norm === 'Rs. Amount') return 'amount';
   if (VARIABLE_UNITS.has(norm)) return 'variable';
   return 'unknown';
 }

@@ -68,7 +68,12 @@ export default function ExpensesPage() {
         setTitle('');
         setAmount('');
         setDescription('');
-        fetchExpenses();
+        if (res.expense) {
+          setExpenses((prev) => [res.expense, ...prev]);
+          setTotalAmount((prev) => prev + (Number(res.expense.amount) || 0));
+        } else {
+          fetchExpenses();
+        }
       }
     } catch (err) {
       alert(err.message || 'Error saving expense');
@@ -81,7 +86,13 @@ export default function ExpensesPage() {
     if (window.confirm('Delete this expense?')) {
       try {
         await expenseApi.delete(id);
-        fetchExpenses();
+        setExpenses((prev) => {
+          const target = prev.find((e) => e._id === id);
+          if (target) {
+            setTotalAmount((tPrev) => Math.max(0, tPrev - (Number(target.amount) || 0)));
+          }
+          return prev.filter((e) => e._id !== id);
+        });
       } catch (err) {
         alert(err.message || 'Error deleting expense');
       }

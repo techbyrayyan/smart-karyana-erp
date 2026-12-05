@@ -85,7 +85,7 @@ export function validateFileMagicBytes(buffer, declaredMime = '') {
  */
 export async function preprocessInvoiceImage(
   file,
-  { maxWidth = 2048, quality = 0.9, rotationDeg = 0, enhanceContrast = true } = {}
+  { maxWidth = 1440, quality = 0.8, rotationDeg = 0, enhanceContrast = true } = {}
 ) {
   if (!file || !file.type || file.type === 'application/pdf' || !file.type.startsWith('image/') || file.type === 'image/svg+xml') {
     return {
@@ -106,20 +106,30 @@ export async function preprocessInvoiceImage(
 
         let targetW = origW;
         let targetH = origH;
-        if (targetW > maxWidth || targetH > maxWidth) {
-          if (targetW > targetH) {
-            targetH = Math.round((targetH * maxWidth) / targetW);
-            targetW = maxWidth;
-          } else {
-            targetW = Math.round((targetW * maxWidth) / targetH);
-            targetH = maxWidth;
+        const maxLongSide = origH / Math.max(1, origW) > 1.6 ? Math.max(maxWidth, 2400) : maxWidth;
+
+        // Upscale narrow parchi photos moderately so small Urdu ink strokes & fractions stay crisp without bloating file size
+        const minDim = Math.min(targetW, targetH);
+        if (minDim < 760 && Math.max(targetW, targetH) < maxLongSide) {
+          const upScale = Math.min(2.0, 760 / Math.max(1, minDim), maxLongSide / Math.max(1, Math.max(targetW, targetH)));
+          if (upScale > 1.05) {
+            targetW = Math.round(targetW * upScale);
+            targetH = Math.round(targetH * upScale);
           }
+        }
+
+        if (targetW > maxWidth || targetH > maxLongSide) {
+          const downScale = Math.min(maxWidth / targetW, maxLongSide / targetH);
+          targetW = Math.round(targetW * downScale);
+          targetH = Math.round(targetH * downScale);
         }
 
         const canvas = document.createElement('canvas');
         canvas.width = swapped ? targetH : targetW;
         canvas.height = swapped ? targetW : targetH;
         const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
 
         ctx.save();
         ctx.translate(canvas.width / 2, canvas.height / 2);
@@ -168,17 +178,50 @@ export async function preprocessInvoiceImage(
             warnings.push('Image appears slightly blurry: verify extracted rates and quantities.');
           }
 
-          // Adaptive contrast stretch for low-light or washed-out receipts
-          if (enhanceContrast && maxLum - minLum > 20 && (avgBrightness < 105 || maxLum - minLum < 165)) {
-            const lo = Math.min(minLum + 8, 90);
-            const hi = Math.max(maxLum - 8, 170);
-            const scale = 255 / Math.max(1, hi - lo);
-            for (let i = 0; i < data.length; i += 4) {
-              data[i] = Math.min(255, Math.max(0, (data[i] - lo) * scale));
-              data[i + 1] = Math.min(255, Math.max(0, (data[i + 1] - lo) * scale));
-              data[i + 2] = Math.min(255, Math.max(0, (data[i + 2] - lo) * scale));
+          // Adaptive contrast stretch & targeted faint-ink sharpening only when needed (avoids slow pixel loops on clear photos)
+          if (enhanceContrast && maxLum - minLum > 15) {
+            const stretchNeeded = avgBrightness < 115 || maxLum - minLum < 165;
+            const sharpenNeeded = edgeScore < 6.5 && canvas.width * canvas.height <= 1_800_000;
+            let pixelsChanged = false;
+
+            if (stretchNeeded) {
+              const lo = Math.min(minLum + 10, 95);
+              const hi = Math.max(maxLum - 8, 175);
+              const scale = 255 / Math.max(1, hi - lo);
+              for (let i = 0; i < data.length; i += 4) {
+                data[i] = Math.min(255, Math.max(0, (data[i] - lo) * scale));
+                data[i + 1] = Math.min(255, Math.max(0, (data[i + 1] - lo) * scale));
+                data[i + 2] = Math.min(255, Math.max(0, (data[i + 2] - lo) * scale));
+              }
+              pixelsChanged = true;
             }
-            ctx.putImageData(imgData, 0, 0);
+
+            // Light 3x3 unsharp kernel only on genuinely blurry/faint moderate-size captures
+            if (sharpenNeeded) {
+              const src = new Uint8ClampedArray(data);
+              const w = canvas.width;
+              const h = canvas.height;
+              const strength = 0.45;
+              for (let y = 1; y < h - 1; y++) {
+                const rowOffset = y * w * 4;
+                for (let x = 1; x < w - 1; x++) {
+                  const idx = rowOffset + x * 4;
+                  const top = idx - w * 4;
+                  const bot = idx + w * 4;
+                  for (let c = 0; c < 3; c++) {
+                    const avgNeighbor =
+                      (src[top + c] + src[bot + c] + src[idx - 4 + c] + src[idx + 4 + c]) * 0.25;
+                    const sharpened = src[idx + c] + (src[idx + c] - avgNeighbor) * strength;
+                    data[idx + c] = sharpened < 0 ? 0 : sharpened > 255 ? 255 : sharpened;
+                  }
+                }
+              }
+              pixelsChanged = true;
+            }
+
+            if (pixelsChanged) {
+              ctx.putImageData(imgData, 0, 0);
+            }
           }
         } catch {
           // Canvas pixel inspection fallback if tainted

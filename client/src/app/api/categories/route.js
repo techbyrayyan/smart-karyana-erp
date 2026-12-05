@@ -17,12 +17,14 @@ export async function GET(request) {
     await connectDB();
     const shopScope = auth.user?.shopId ? { shopId: auth.user.shopId } : {};
 
-    const categoriesFromDb = await Category.find(shopScope).sort({ name: 1 }).lean();
-    const productCategories = await Product.distinct('category', {
-      ...shopScope,
-      isArchived: { $ne: true },
-      isMerged: { $ne: true },
-    });
+    const [categoriesFromDb, productCategories] = await Promise.all([
+      Category.find(shopScope).sort({ name: 1 }).lean(),
+      Product.distinct('category', {
+        ...shopScope,
+        isArchived: { $ne: true },
+        isMerged: { $ne: true },
+      }),
+    ]);
 
     const existingNames = new Set(categoriesFromDb.map((c) => c.name.toLowerCase().trim()));
     const extraCategories = [];

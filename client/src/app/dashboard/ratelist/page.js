@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import MobileAppShell from '../../../components/layout/MobileAppShell';
 import { useLanguage } from '../../../context/LanguageContext';
 import { rateListApi } from '../../../lib/api';
@@ -39,9 +39,8 @@ export default function RateListManagementPage() {
   // Active top tab: 'view' | 'upload'
   const [activeTab, setActiveTab] = useState('view');
 
-  // Products & Stats State
-  const [products, setProducts] = useState([]);
-  const [stats, setStats] = useState({ totalItems: 0, weightItems: 0, pieceItems: 0, lastUploadDate: null });
+  // Full Rate List loaded once & filtered locally in 0ms
+  const [allProducts, setAllProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
@@ -90,18 +89,14 @@ export default function RateListManagementPage() {
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deletingProduct, setDeletingProduct] = useState(false);
 
-  // Fetch Rate List
+  // Fetch Rate List once cleanly
   const fetchRateList = async () => {
     try {
       setLoading(true);
       setError('');
-      const res = await rateListApi.get({
-        q: searchTerm,
-        unitType: unitTypeFilter,
-      });
+      const res = await rateListApi.get();
       if (res.success) {
-        setProducts(res.products || []);
-        if (res.stats) setStats(res.stats);
+        setAllProducts(res.products || []);
       }
     } catch (err) {
       setError(err.message || 'Error fetching rate list');
@@ -112,15 +107,46 @@ export default function RateListManagementPage() {
 
   useEffect(() => {
     fetchRateList();
-  }, [unitTypeFilter]);
+  }, []);
 
-  // Debounced search
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      fetchRateList();
-    }, 300);
-    return () => clearTimeout(handler);
-  }, [searchTerm]);
+  // Instant 0ms local filtering + live stats computation
+  const { products, stats } = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    const numQ = Number(searchTerm.trim());
+
+    let weightItems = 0;
+    let pieceItems = 0;
+    let lastUploadDate = null;
+
+    const filtered = allProducts.filter((p) => {
+      if (p.unitType === 'weight') weightItems++;
+      else pieceItems++;
+
+      if (p.lastRateListUpdate && (!lastUploadDate || new Date(p.lastRateListUpdate) > new Date(lastUploadDate))) {
+        lastUploadDate = p.lastRateListUpdate;
+      }
+
+      if (unitTypeFilter !== 'all' && p.unitType !== unitTypeFilter) return false;
+      if (!q) return true;
+      return (
+        (p.name && p.name.toLowerCase().includes(q)) ||
+        (p.nameUrdu && p.nameUrdu.toLowerCase().includes(q)) ||
+        (p.barcode && p.barcode.toLowerCase().includes(q)) ||
+        (p.variant && p.variant.toLowerCase().includes(q)) ||
+        (!isNaN(numQ) && numQ > 0 && Number(p.productId) === numQ)
+      );
+    });
+
+    return {
+      products: filtered,
+      stats: {
+        totalItems: allProducts.length,
+        weightItems,
+        pieceItems,
+        lastUploadDate,
+      },
+    };
+  }, [allProducts, searchTerm, unitTypeFilter]);
 
   // Fetch Upload Batch History
   const fetchBatchHistory = async () => {
@@ -137,15 +163,15 @@ export default function RateListManagementPage() {
     }
   };
 
-  // Contrast-enhanced 2048px preprocessing for Urdu handwritten / printed rate list sheets
+  // Fast crisp ~1440px preprocessing for Urdu handwritten / printed rate list sheets
   const compressImage = async (file) => {
     if (!file || !file.type || !file.type.startsWith('image/')) return file;
     const processed = await preprocessInvoiceImage(file, {
-      maxDimension: 2048,
-      quality: 0.9,
+      maxWidth: 1440,
+      quality: 0.8,
       enhanceContrast: true,
     });
-    return processed?.file || file;
+    return processed?.processedFile || file;
   };
 
   // Handle Gallery / File selection
@@ -304,7 +330,21 @@ export default function RateListManagementPage() {
       const res = await rateListApi.updatePrice(prod._id, numPrice);
       if (res.success) {
         setEditingProdId(null);
-        fetchRateList();
+        const nowIso = new Date().toISOString();
+        setAllProducts((prev) =>
+          prev.map((item) =>
+            item._id === prod._id
+              ? {
+                  ...item,
+                  ...(res.product || {}),
+                  pricePerUnit: numPrice,
+                  sellingPrice: numPrice,
+                  salePrice: numPrice,
+                  lastRateListUpdate: nowIso,
+                }
+              : item
+          )
+        );
       }
     } catch (err) {
       alert(err.message || 'Error updating price');
@@ -333,7 +373,16 @@ export default function RateListManagementPage() {
           price: '',
           category: 'General Kiryana',
         });
-        fetchRateList();
+        if (res.product) {
+          setAllProducts((prev) => {
+            const exists = prev.some((p) => String(p._id) === String(res.product._id));
+            return exists
+              ? prev.map((p) => (String(p._id) === String(res.product._id) ? res.product : p))
+              : [...prev, res.product];
+          });
+        } else {
+          fetchRateList();
+        }
         setSuccessMsg(res.message);
       }
     } catch (err) {
@@ -352,13 +401,7 @@ export default function RateListManagementPage() {
       const res = await rateListApi.deleteProduct(deleteTarget._id);
       if (res.success) {
         setSuccessMsg(`"${deleteTarget.name}" deleted from rate list successfully.`);
-        setProducts((prev) => prev.filter((p) => p._id !== deleteTarget._id));
-        setStats((prev) => ({
-          ...prev,
-          totalItems: Math.max(0, prev.totalItems - 1),
-          weightItems: deleteTarget.unitType === 'weight' ? Math.max(0, prev.weightItems - 1) : prev.weightItems,
-          pieceItems: deleteTarget.unitType !== 'weight' ? Math.max(0, prev.pieceItems - 1) : prev.pieceItems,
-        }));
+        setAllProducts((prev) => prev.filter((p) => p._id !== deleteTarget._id));
         setDeleteTarget(null);
       } else {
         setError(res.message || 'Failed to delete product');

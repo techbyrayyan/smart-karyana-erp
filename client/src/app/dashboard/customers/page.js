@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import MobileAppShell from '../../../components/layout/MobileAppShell';
 import { useLanguage } from '../../../context/LanguageContext';
@@ -21,7 +21,7 @@ import {
 export default function CustomersPage() {
   const { t } = useLanguage();
 
-  const [customers, setCustomers] = useState([]);
+  const [allCustomers, setAllCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [hasBalanceFilter, setHasBalanceFilter] = useState(false);
@@ -37,13 +37,9 @@ export default function CustomersPage() {
   const fetchCustomers = async () => {
     try {
       setLoading(true);
-      const params = {};
-      if (search) params.search = search;
-      if (hasBalanceFilter) params.hasBalance = 'true';
-
-      const res = await customerApi.getAll(params);
+      const res = await customerApi.getAll();
       if (res.success) {
-        setCustomers(res.customers || []);
+        setAllCustomers(res.customers || []);
       }
     } catch (err) {
       console.error('Error loading customers:', err);
@@ -53,9 +49,22 @@ export default function CustomersPage() {
   };
 
   useEffect(() => {
-    const delay = setTimeout(fetchCustomers, 200);
-    return () => clearTimeout(delay);
-  }, [search, hasBalanceFilter]);
+    fetchCustomers();
+  }, []);
+
+  // Instant 0ms filtering on search & balance toggle
+  const customers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allCustomers.filter((c) => {
+      if (hasBalanceFilter && !(Number(c.balance) > 0)) return false;
+      if (!q) return true;
+      return (
+        (c.name && c.name.toLowerCase().includes(q)) ||
+        (c.phone && c.phone.toLowerCase().includes(q)) ||
+        (c.address && c.address.toLowerCase().includes(q))
+      );
+    });
+  }, [allCustomers, search, hasBalanceFilter]);
 
   const handleCreateCustomer = async (e) => {
     e.preventDefault();
@@ -76,7 +85,11 @@ export default function CustomersPage() {
         setPhone('');
         setAddress('');
         setInitialBalance('');
-        fetchCustomers();
+        if (res.customer) {
+          setAllCustomers((prev) => [res.customer, ...prev]);
+        } else {
+          fetchCustomers();
+        }
       }
     } catch (err) {
       alert(err.message || 'Error creating customer');
@@ -94,7 +107,7 @@ export default function CustomersPage() {
     if (window.confirm(`Kya aap "${name}" ka khata mukammal delete karna chahtay hain?`)) {
       try {
         await customerApi.delete(id);
-        fetchCustomers();
+        setAllCustomers((prev) => prev.filter((c) => c._id !== id));
       } catch (err) {
         alert(err.message || 'Error deleting customer');
       }
@@ -107,7 +120,9 @@ export default function CustomersPage() {
     if (window.confirm(`Kya "${name}" ne Rs. ${balance} ka sara udhaar ada kar diya hai?`)) {
       try {
         await customerApi.recordPayment(id, balance, 'Full udhaar paid and cleared');
-        fetchCustomers();
+        setAllCustomers((prev) =>
+          prev.map((c) => (c._id === id ? { ...c, balance: 0 } : c))
+        );
       } catch (err) {
         alert(err.message || 'Error recording payment');
       }

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import MobileAppShell from '../../../components/layout/MobileAppShell';
 import { useLanguage } from '../../../context/LanguageContext';
@@ -25,7 +25,7 @@ import {
 export default function ProductsPage() {
   const { t, language } = useLanguage();
 
-  const [products, setProducts] = useState([]);
+  const [allProducts, setAllProducts] = useState([]);
   const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -58,18 +58,9 @@ export default function ProductsPage() {
   const fetchProducts = async () => {
     try {
       setLoading(true);
-      const params = {
-        includeOutOfStock: 'true',
-      };
-      if (search) params.search = search;
-      if (selectedCategory && selectedCategory !== 'All') params.category = selectedCategory;
-      if (showLowStockOnly) params.lowStock = 'true';
-      else if (stockFilter === 'out_of_stock') params.stockStatus = 'out_of_stock';
-      else if (stockFilter === 'in_stock') params.stockStatus = 'in_stock';
-
-      const res = await productApi.getAll(params);
+      const res = await productApi.getAll({ includeOutOfStock: 'true' });
       if (res.success) {
-        setProducts(res.products || []);
+        setAllProducts(res.products || []);
       }
     } catch (err) {
       console.error('Error fetching products:', err);
@@ -78,16 +69,48 @@ export default function ProductsPage() {
     }
   };
 
+  // Load categories & full product catalog ONCE in parallel cleanly
   useEffect(() => {
-    fetchCategories();
+    let mounted = true;
+    setLoading(true);
+    Promise.allSettled([
+      categoryApi.getAll(),
+      productApi.getAll({ includeOutOfStock: 'true' }),
+    ]).then(([catRes, prodRes]) => {
+      if (!mounted) return;
+      if (catRes.status === 'fulfilled' && catRes.value?.success && catRes.value.categories) {
+        setCategories(catRes.value.categories);
+      }
+      if (prodRes.status === 'fulfilled' && prodRes.value?.success) {
+        setAllProducts(prodRes.value.products || []);
+      }
+      setLoading(false);
+    });
+    return () => {
+      mounted = false;
+    };
   }, []);
 
-  useEffect(() => {
-    const delayDebounce = setTimeout(() => {
-      fetchProducts();
-    }, 250);
-    return () => clearTimeout(delayDebounce);
-  }, [search, selectedCategory, showLowStockOnly, stockFilter]);
+  // Instant 0ms local filtering across search, category, low-stock & out-of-stock pills
+  const products = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allProducts.filter((p) => {
+      if (selectedCategory && selectedCategory !== 'All' && p.category !== selectedCategory) return false;
+      const curStock = Number(p.currentStock) || 0;
+      const minAlert = Number(p.minStockAlert) || 0;
+      if (showLowStockOnly && curStock > minAlert) return false;
+      if (!showLowStockOnly && stockFilter === 'out_of_stock' && curStock > 0) return false;
+      if (!showLowStockOnly && stockFilter === 'in_stock' && curStock <= 0) return false;
+      if (!q) return true;
+      return (
+        (p.name && p.name.toLowerCase().includes(q)) ||
+        (p.nameUrdu && p.nameUrdu.toLowerCase().includes(q)) ||
+        (p.category && p.category.toLowerCase().includes(q)) ||
+        (p.brand && p.brand.toLowerCase().includes(q)) ||
+        (p.variant && p.variant.toLowerCase().includes(q))
+      );
+    });
+  }, [allProducts, search, selectedCategory, showLowStockOnly, stockFilter]);
 
   const handleCreateCategory = async (e) => {
     if (e) e.preventDefault();
@@ -121,9 +144,8 @@ export default function ProductsPage() {
     try {
       await productApi.delete(deleteTarget._id);
       setDeleteSuccess(`"${deleteTarget.name}" deleted successfully.`);
-      setProducts((prev) => prev.filter((p) => p._id !== deleteTarget._id));
+      setAllProducts((prev) => prev.filter((p) => p._id !== deleteTarget._id));
       setDeleteTarget(null);
-      fetchCategories();
       setTimeout(() => setDeleteSuccess(''), 3000);
     } catch (err) {
       alert(err.message || 'Error deleting product');

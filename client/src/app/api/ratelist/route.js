@@ -49,8 +49,9 @@ export async function GET(request) {
       filter.$or = orClauses;
     }
 
-    // Sort by productId ascending (1, 2, 3...) or name
+    // Sort by productId ascending (1, 2, 3...) or name (omit massive priceHistory array from list fetch)
     const products = await Product.find(filter)
+      .select('-priceHistory')
       .sort({ productId: 1, createdAt: -1 })
       .lean();
 

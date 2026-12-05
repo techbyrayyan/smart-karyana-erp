@@ -32,38 +32,19 @@ export function getCandidateModels() {
   return list.filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
 }
 
-/**
- * Verify model availability via Gemini models metadata endpoint (cached briefly).
- * Falls back gracefully if metadata endpoint is blocked or unreachable.
- */
-async function checkModelAvailability(model, apiKey, signal) {
-  const cached = MODEL_AVAILABILITY_CACHE.get(model);
-  if (cached && Date.now() - cached.checkedAt < MODEL_CACHE_TTL_MS) {
-    return cached.available;
-  }
+const CATALOG_DIGEST_PROJECTION =
+  '_id productId name nameUrdu brand variant packSize unit unitType sellingPrice pricePerUnit salePrice variations currentStock category';
 
-  try {
-    const metaUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}?key=${apiKey}`;
-    const res = await fetch(metaUrl, { method: 'GET', signal });
-    if (res.ok) {
-      MODEL_AVAILABILITY_CACHE.set(model, { available: true, checkedAt: Date.now() });
-      return true;
-    }
-    if (res.status === 404) {
-      MODEL_AVAILABILITY_CACHE.set(model, { available: false, checkedAt: Date.now() });
-      return false;
-    }
-  } catch {
-    // Network/timeout on metadata check: allow generateContent attempt directly
-  }
-  return true;
+function isModelCachedUnavailable(model) {
+  const cached = MODEL_AVAILABILITY_CACHE.get(model);
+  return Boolean(cached && cached.available === false && Date.now() - cached.checkedAt < MODEL_CACHE_TTL_MS);
 }
 
 function buildCatalogDigest(existingProducts = [], { includePrice = false } = {}) {
   if (!Array.isArray(existingProducts) || existingProducts.length === 0) return '';
   const sample = existingProducts
     .filter((p) => p && !p.isArchived && !p.isMerged)
-    .slice(0, 250)
+    .slice(0, 160)
     .map((p) => {
       const parts = [p.name];
       if (p.nameUrdu) parts.push(p.nameUrdu);
@@ -85,42 +66,64 @@ function buildInvoicePrompt(catalogDigest = '', { mode = 'purchase' } = {}) {
   return `
 You are an expert Pakistani / South Asian Kiryana Store & Urdu Handwriting OCR Specialist.
 Analyze this ${isSaleParchi ? 'customer order parchi / handwritten grocery slip' : 'supplier invoice, mandi bill, thermal receipt, PDF, or handwritten parchi'} carefully.
-Most local Kiryana slips are written FAST in messy cursive Urdu handwriting (Nastaliq / Shikasta / کچی لکھائی) on ruled/lined notebook paper (کاپی / رجسٹر) where dots (نقطے) may be missing, joined, or faded, OR in mixed Urdu + Roman Urdu + English.
+Most local Kiryana slips are written FAST in messy cursive Urdu handwriting (Nastaliq / Shikasta / کچی لکھائی) on ruled/lined notebook paper (کاپی / رجسٹر) where dots (نقطے) may be missing, joined, abbreviated, or faint, OR in mixed Urdu + Roman Urdu + English.
 
 HOW TO READ MESSY HANDWRITTEN URDU PARCHIS ACCURATELY:
-1. Ignore blue/red horizontal notebook margin lines; read line by line top-to-bottom carefully without skipping faint ink lines.
+1. Ignore blue/red horizontal notebook margin lines; read strictly line by line top-to-bottom without skipping faint ink lines or merging two lines together.
 2. Recognize common sloppy/fast Kiryana Urdu word shapes (even with missing dots or hurried strokes):
    - چاول / چال / سادہ چاول / باسمتی چاول / ٹوٹا چاول -> Chawal / Rice (e.g. "چاول 2 کلو" = Chawal 2 KG)
    - آٹا / آتا / اتا / گندم -> Atta / Wheat Flour (e.g. "آٹا 2 کلو" = Atta 2 KG)
-   - گھی / کھی / بناسپتی گھی -> Ghee / Banaspati (e.g. "گھی ایک" = Ghee 1 Packet or Piece)
-   - تیل / کوکنگ آئل / آئل -> Cooking Oil
-   - چینی / شکر / حینی -> Cheeni / Sugar
-   - دال چنا / چنے کی دال / دال چنہ / دال چاء -> Daal Chana
-   - دال مسور / لال دال -> Daal Masoor
-   - دال مونگ / پیلی دال -> Daal Moong
-   - دال ماش -> Daal Mash
-   - صابن / صان / لکس / ڈٹول / لائف بوائے -> Sabun / Soap (keep brand: Lux Sabun, Dettol Sabun, Lifebuoy Sabun)
-   - چائے / پتی / ٹپال / لپٹن -> Tea / Patti
-   - نمک, لال مرچ / مرچ, ہلدی, دھنیا, زیرہ, مصالحہ, سرف, شیمپو, بسکٹ, انڈے, دودھ, ماچس, دہی, مکھن.
-3. Convert ALL Urdu numerals & spoken Urdu quantity words accurately:
+   - گھی / کھی / بناسپتی گھی -> Ghee / Banaspati
+   - صوفی آئل / تیل / کوکنگ آئل / آئل -> Sufi Oil / Cooking Oil (e.g. "1 لیٹر صوفی آئل" = Sufi Oil 1 Liter)
+   - چینی / حینی -> Cheeni / Sugar | شکر -> Shakkar / Brown Sugar (NEVER merge Cheeni and Shakkar)
+   - ٹپال دانی دار / چائے / پتی / لپٹن -> Tapal Danedar Tea / Patti
+   - دال چنا / چنے کی دال -> Daal Chana | دال مسور -> Daal Masoor | دال مونگ / دھلی مونگ -> Daal Moong | دال ماش -> Daal Mash
+   - سفید چنے -> Safaid Chanay | کالے چنے -> Kalay Chanay | دال لوبیا / لوبیا -> Daal Lobia
+   - ثابت گرم مصالحہ / گرم مصالحہ -> Sabit Garam Masala | کالی مرچیں -> Kali Mirchain | ثابت مرچیں / لال مرچ -> Lal Mirch / Sabit Mirch
+   - سویا ساس -> Soy Sauce | چلی ساس -> Chilli Sauce | نمک -> Namak | میکرونی -> Macaroni
+   - پیاز / لہسن / ادرک / ہلدی / دھنیا / زیرہ / بیسن / سوجی / میدہ / انڈے / دودھ / ماچس / بسکٹ / سرف / شیمپو
+   - صابن / لکس / ڈٹول / لائف بوائے -> Sabun / Soap (keep brand: Lux Sabun, Dettol Sabun, Lifebuoy Sabun)
+3. Convert ALL Urdu numerals, fractions, & handwritten unit abbreviations accurately:
    - Urdu digits: ۰=0, ۱=1, ۲=2, ۳=3, ۴=4, ۵=5, ۶=6, ۷=7, ۸=8, ۹=9, ٫=.
    - Spoken words: ایک = 1, دو = 2, تین = 3, چار = 4, پانچ = 5, چھ = 6, سات = 7, آٹھ = 8, نو = 9, دس = 10, بارہ = 12.
-   - Fractions & halves: آدھا / ادھا / ۱/۲ / ½ + کلو = quantity 0.5, unit "KG" (or "آدھا کلو"); پاؤ / پاو / ۱/۴ / ¼ = quantity 1, unit "Pao" (or 0.25 KG); ڈیڑھ = 1.5; سوا = 1.25; ڈھائی / اڑھائی = 2.5.
-   - Units: کلو / کل / ک -> KG | گرام / گ -> Gram | پاؤ / پاو -> Pao | آدھا کلو -> Half KG | من -> Maund | لیٹر / لٹر -> Liter | ملی لیٹر -> ML | عدد / پیس / دانہ -> Piece | پیکٹ / پکٹ / پیک -> Packet | درجن -> Dozen | بوری -> Bori | پیٹی / کارٹن -> Peti | ڈبہ -> Box.
-   - If customer wrote ONLY an item + Urdu quantity word with NO unit word after items sold by packet/piece like "گھی ایک", look at the Shop Inventory Catalog below to infer the item's matching unit ("Packet" or "Piece" or "KG")! If no unit is clear on weight staples (چاول، آٹا، چینی، دال), default weight unit to "KG".
+   - Fractions & halves (look closely at cursive fractions before "ک" or "کلو" or "پاؤ"):
+     * ۱/۲ کلو / ½ کلو / ½ ک / آدھا کلو / ادھا کلو -> quantity: 0.5, unit: "KG"
+     * ۱/۴ کلو / ¼ کلو / پاؤ / پاو / ایک پاؤ -> quantity: 1, unit: "Pao" (250g)
+     * ۱/۲ پاؤ / ½ پاؤ / آدھا پاؤ -> quantity: 1, unit: "Half Pao" (125g)
+     * ۳ پاؤ / تین پاؤ / ۳/۴ کلو / ¾ کلو -> quantity: 1, unit: "Three Pao" (750g)
+     * ڈیڑھ کلو -> quantity: 1.5, unit: "KG" | سوا کلو -> quantity: 1.25, unit: "KG" | ڈھائی / اڑھائی کلو -> quantity: 2.5, unit: "KG"
+     * آدھا درجن / ½ درجن -> quantity: 1, unit: "Half Dozen" (6 pieces)
+   - Units (Urdu + handwritten shorthand + English):
+     * کلو / کل / ک (curved kaf stroke) / کلوگرام -> KG
+     * گرام / گ -> Gram | ملی گرام -> MG
+     * پاؤ / پاو -> Pao | آدھا پاؤ -> Half Pao | تین پاؤ -> Three Pao
+     * من -> Maund | لیٹر / لٹر / لتڑ -> Liter | ملی لیٹر -> ML
+     * عدد / پیس / دانہ / بوتل -> Piece | پیکٹ / پکٹ / پیک -> Packet
+     * درجن -> Dozen | آدھا درجن -> Half Dozen | بوری -> Bori | پیٹی / کارٹن -> Peti | ڈبہ -> Box
+   - RUPEE-AMOUNT ORDERS (VERY COMMON IN PAKISTANI KIRYANA):
+     When a line specifies a currency amount instead of a weight/count—e.g. "150 ثابت گرم مصالحہ", "200 روپے کالی مرچیں", "100 روپے ثابت مرچیں", "100 کا زیرہ", "50 روپے ہلدی":
+     Set "isAmountOrder": true, "requestedAmount": 150, "quantity": 1, "unit": "Rs. Amount", "unitPrice": 150, "lineTotal": 150.
+     NEVER treat "150" in "150 ثابت گرم مصالحہ" as 150 KG or 150 Pieces!
+   - Only output "Dozen" when "درجن", "doz", "dz", or "dozen" is ACTUALLY written on the slip.
+   - If customer wrote ONLY an item + Urdu count word with NO unit word like "ایک نمک" or "ایک سویا ساس" or "گھی ایک", use the Shop Inventory Catalog below or default to "Packet" / "Piece". If weight staples (چاول، آٹا، چینی، شکر، دال) have no clear unit after a count like 2/3, default to "KG".
 
 FEW-SHOT EXAMPLES OF MESSY HANDWRITTEN URDU LINES:
-- Line: "چاول ۲ کلو" -> originalText: "چاول 2 کلو", normalizedName: "Chawal", productNameUrdu: "چاول", quantity: 2, unit: "KG", unitPrice: null
-- Line: "گھی ایک" -> originalText: "گھی ایک", normalizedName: "Ghee", productNameUrdu: "گھی", quantity: 1, unit: "Packet", unitPrice: null
-- Line: "دال چنا آدھا کلو" -> originalText: "دال چنا آدھا کلو", normalizedName: "Daal Chana", productNameUrdu: "دال چنا", variant: "Chana", quantity: 0.5, unit: "KG", unitPrice: null
-- Line: "آٹا 2 کلو" -> originalText: "آٹا 2 کلو", normalizedName: "Atta", productNameUrdu: "آٹا", quantity: 2, unit: "KG", unitPrice: null
+- "1 لیٹر صوفی آئل" -> lineNumber: 1, rawUrduTranscript: "1 لیٹر صوفی آئل", isLineReadable: true, normalizedName: "Sufi Cooking Oil", productNameUrdu: "صوفی آئل", quantity: 1, unit: "Liter", isAmountOrder: false, unitPrice: null
+- "1/2 کلو ٹپال دانی دار" -> lineNumber: 4, rawUrduTranscript: "1/2 کلو ٹپال دانی دار", isLineReadable: true, normalizedName: "Tapal Danedar", productNameUrdu: "ٹپال دانی دار", quantity: 0.5, unit: "KG", isAmountOrder: false, unitPrice: null
+- "1/2 پاؤ کالی مرچ" -> lineNumber: 6, rawUrduTranscript: "1/2 پاؤ کالی مرچ", isLineReadable: true, normalizedName: "Kali Mirch", productNameUrdu: "کالی مرچ", quantity: 1, unit: "Half Pao", isAmountOrder: false, unitPrice: null
+- "150 ثابت گرم مصالحہ" -> lineNumber: 11, rawUrduTranscript: "150 ثابت گرم مصالحہ", isLineReadable: true, normalizedName: "Sabit Garam Masala", productNameUrdu: "ثابت گرم مصالحہ", quantity: 1, unit: "Rs. Amount", isAmountOrder: true, requestedAmount: 150, unitPrice: 150, lineTotal: 150
+- "200 روپے کالی مرچیں" -> lineNumber: 12, rawUrduTranscript: "200 روپے کالی مرچیں", isLineReadable: true, normalizedName: "Kali Mirchain", productNameUrdu: "کالی مرچیں", quantity: 1, unit: "Rs. Amount", isAmountOrder: true, requestedAmount: 200, unitPrice: 200, lineTotal: 200
+- "2 درجن انڈے" -> lineNumber: 13, rawUrduTranscript: "2 درجن انڈے", isLineReadable: true, normalizedName: "Anda", productNameUrdu: "انڈے", quantity: 2, unit: "Dozen", isAmountOrder: false, unitPrice: null
+- [An illegible / smudged / clipped handwritten line #7] -> lineNumber: 7, rawUrduTranscript: "", isLineReadable: false, unreadableReason: "Handwriting is too faint/smudged to read reliably", normalizedName: null, productName: null, productNameUrdu: null, quantity: null, unit: null, unitPrice: null, lineTotal: null, confidence: 0.15
 
-CRITICAL ACCURACY RULES:
-1. Preserve "originalText" in Urdu/Roman/English exactly as seen on the slip, provide clean "normalizedName" AND ALWAYS populate accurate Urdu "productNameUrdu".
-2. NEVER invent or fabricate unreadable numbers or prices! ${isSaleParchi ? 'Customer parchis rarely show prices—set unitPrice and lineTotal to null unless explicitly written on the slip (system looks up live Shop Rate List prices).' : 'If a purchase rate, quantity, or name is unreadable/missing, set that numeric field to null (NEVER guess selling price as purchase price), lower fieldConfidence (< 0.6), and explain in "warnings".'}
-3. When a handwritten item clearly corresponds to an item in the Shop Inventory Catalog below (e.g. handwritten "چاول" -> catalog "Sada Chawal | سادہ چاول"), you may use the clean base/catalog name while preserving raw Urdu in "originalText" and "productNameUrdu". NEVER merge different items or variants (e.g. NEVER map "دال چنا" to "دال مسور", or "ٹوٹا چاول" to "باسمتی چاول", or "Lux Sabun" to "Dove Sabun").
-4. Extract EVERY visible line item without skipping any row (even on 50+ item lists).
-5. Provide "alternatives" (up to 2) if a sloppy handwritten word could reasonably be read in two ways.
+ZERO-HALLUCINATION & BLANK-SLOT GROUNDING RULES (CRITICAL):
+1. Step 1 (Visual Grounding): On every visible handwritten line top-to-bottom, FIRST write what ink characters actually exist into "rawUrduTranscript" and assign sequential "lineNumber" (1, 2, 3...).
+2. NEVER guess, hallucinate, or substitute unrelated English words (like "Masks", "Apple", "Fumas", etc.) when a line is illegible, smudged, clipped, or ambiguous!
+3. If a handwritten row is unreadable or you are less than confident what product is written on that row:
+   - You MUST still emit a slot in "items" at its exact "lineNumber" with "isLineReadable": false, "unreadableReason": "<brief reason>", "normalizedName": null, "productName": null, "productNameUrdu": null, "unitPrice": null, "lineTotal": null, "confidence": 0.15!
+   - NEVER omit the row and NEVER invent fake products or fake prices to fill the row!
+4. NEVER invent or fabricate numbers or prices! ${isSaleParchi ? 'Customer parchis rarely show prices—set unitPrice and lineTotal to null unless a price OR rupee amount order ("150 ثابت گرم مصالحہ" / "200 روپے کالی مرچیں") is explicitly written on the slip (system looks up live Shop Rate List prices).' : 'If a purchase rate, quantity, or name is unreadable/missing, set that numeric field to null (NEVER guess selling price as purchase price), lower fieldConfidence (< 0.6), and explain in "warnings".'}
+5. When a handwritten item clearly corresponds to an item in the Shop Inventory Catalog below, match it while keeping distinct variants separate (NEVER merge "دال چنا" with "دال مسور", or "شکر" with "چینی", or "سفید چنے" with "کالے چنے").
 ${catalogDigest ? `\nExisting Shop Inventory Catalog (match carefully against these exact shop items & Urdu names):\n${catalogDigest}\n` : ''}
 Return ONLY a strict JSON object matching this exact schema:
 {
@@ -131,15 +134,21 @@ Return ONLY a strict JSON object matching this exact schema:
   "documentType": "printed_invoice | handwritten_parchi | thermal_receipt | pdf_bill",
   "items": [
     {
+      "lineNumber": 1,
+      "rawUrduTranscript": "Exact visible handwritten/printed words on this line",
+      "isLineReadable": true,
+      "unreadableReason": null,
       "originalText": "Raw line text as written on the invoice/parchi",
-      "normalizedName": "Clean normalized English/Roman name",
-      "productName": "Same as normalizedName",
-      "productNameUrdu": "Urdu script name (e.g. چاول, آٹا, گھی, دال چنا)",
+      "normalizedName": "Clean normalized English/Roman name or null if unreadable",
+      "productName": "Same as normalizedName or null if unreadable",
+      "productNameUrdu": "Urdu script name (e.g. چاول, آٹا, گھی, دال چنا) or null if unreadable",
       "brand": "Brand name if visible, else empty string",
       "variant": "Variant if visible (e.g. Tota, Super, Chana, Masoor), else empty string",
       "packSize": "Pack size if printed (e.g. 100g, 190g, 1L), else empty string",
+      "isAmountOrder": false,
+      "requestedAmount": null,
       "quantity": 1,
-      "unit": "KG | Gram | MG | Pao | Half KG | Maund | Liter | ML | Piece | Packet | Dozen | Bori | Peti | Box",
+      "unit": "KG | Gram | MG | Half Pao | Pao | Half KG | Three Pao | Maund | Liter | ML | Piece | Packet | Half Dozen | Dozen | Bori | Peti | Box | Rs. Amount",
       "unitPrice": null,
       "lineTotal": null,
       "category": "Atta / Grains | Daalen / Pulses | Ghee / Cooking Oil | Spices / Masalay | Beverages | Dairy | Snacks | Soaps & Detergents | General Kiryana",
@@ -206,9 +215,9 @@ Ensure all prices are pure numbers (no "Rs.", "PKR", or commas).
 `;
 
 /**
- * Common helper to invoke configured Google Gemini Vision models with availability checks & safe fallback.
+ * Common helper to invoke configured Google Gemini Vision models quickly without pre-flight roundtrips.
  */
-async function callGeminiVision(promptText, imageFiles) {
+async function callGeminiVision(promptText, imageFiles, { thinkingBudget = 256, mediaResolution = 'MEDIA_RESOLUTION_HIGH' } = {}) {
   const apiKey = process.env.AI_OCR_API_KEY;
   if (!apiKey) {
     throw new Error('AI_OCR_API_KEY is not configured in environment.');
@@ -228,13 +237,10 @@ async function callGeminiVision(promptText, imageFiles) {
     });
   }
 
-  const payload = {
-    contents: [{ parts }],
-    generationConfig: {
-      response_mime_type: 'application/json',
-      temperature: 0.1,
-      maxOutputTokens: 8192,
-    },
+  const baseGenerationConfig = {
+    response_mime_type: 'application/json',
+    temperature: 0,
+    maxOutputTokens: 8192,
   };
 
   let data = null;
@@ -244,19 +250,15 @@ async function callGeminiVision(promptText, imageFiles) {
 
   for (let i = 0; i < candidateModels.length; i++) {
     const model = candidateModels[i];
+    if (!customApiUrl && isModelCachedUnavailable(model)) {
+      lastError = new Error(`Configured AI OCR model "${model}" is not available.`);
+      continue;
+    }
+
     try {
       const controller = new AbortController();
-      const timeoutMs = i === 0 ? 35000 : 20000;
+      const timeoutMs = i === 0 ? 28000 : 18000;
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-      if (!customApiUrl) {
-        const available = await checkModelAvailability(model, apiKey, controller.signal);
-        if (!available) {
-          clearTimeout(timeoutId);
-          lastError = new Error(`Configured AI OCR model "${model}" is not available.`);
-          continue;
-        }
-      }
 
       const baseEndpoint =
         i === 0 && customApiUrl
@@ -265,17 +267,44 @@ async function callGeminiVision(promptText, imageFiles) {
       const separator = baseEndpoint.includes('?') ? '&' : '?';
       const apiUrl = `${baseEndpoint}${separator}key=${apiKey}`;
 
-      const response = await fetch(apiUrl, {
+      const isGemini25 = /^gemini-2\.5/i.test(model);
+      const isFlash25 = /^gemini-2\.5-flash/i.test(model);
+      const advancedConfig = { ...baseGenerationConfig };
+      if (isGemini25) {
+        if (mediaResolution) advancedConfig.mediaResolution = mediaResolution;
+        if (isFlash25 && Number.isFinite(thinkingBudget)) {
+          advancedConfig.thinkingConfig = { thinkingBudget };
+        }
+      }
+
+      const primaryPayload = {
+        contents: [{ parts }],
+        generationConfig: isGemini25 ? advancedConfig : baseGenerationConfig,
+      };
+
+      let response = await fetch(apiUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(primaryPayload),
         signal: controller.signal,
       });
+
+      // Fallback cleanly if endpoint/model rejects mediaResolution or thinkingConfig
+      if (!response.ok && response.status === 400 && isGemini25) {
+        await response.text();
+        response = await fetch(apiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts }], generationConfig: baseGenerationConfig }),
+          signal: controller.signal,
+        });
+      }
       clearTimeout(timeoutId);
 
       if (response.ok) {
         const json = await response.json();
         if (json?.candidates?.[0]?.content?.parts?.[0]?.text) {
+          MODEL_AVAILABILITY_CACHE.set(model, { available: true, checkedAt: Date.now() });
           data = json;
           usedModel = model;
           break;
@@ -283,6 +312,9 @@ async function callGeminiVision(promptText, imageFiles) {
       } else {
         const errStatus = response.status;
         await response.text(); // drain body without leaking raw upstream errors/keys
+        if (errStatus === 404) {
+          MODEL_AVAILABILITY_CACHE.set(model, { available: false, checkedAt: Date.now() });
+        }
         lastError = new Error(`AI OCR provider returned status ${errStatus} for model "${model}".`);
       }
     } catch (err) {
@@ -403,11 +435,16 @@ export function validateExtractedInvoiceMath(parsedInvoice = {}, enrichedItems =
  */
 export async function parseRateListImages(imageFiles, options = {}) {
   const { shopId = null } = options || {};
-  const { parsed, modelUsed } = await callGeminiVision(RATE_LIST_PROMPT, imageFiles);
-
   const filter = { isArchived: { $ne: true }, isMerged: { $ne: true } };
   if (shopId) filter.shopId = shopId;
-  const existingProducts = await Product.find(filter).lean();
+
+  const [{ parsed, modelUsed }, existingProducts] = await Promise.all([
+    callGeminiVision(RATE_LIST_PROMPT, imageFiles, {
+      thinkingBudget: 0,
+      mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+    }),
+    Product.find(filter).select(CATALOG_DIGEST_PROJECTION).lean(),
+  ]);
 
   const items = (parsed.items || []).map((item, index) => {
     const rawPrice = Number(item.price) || 0;
@@ -474,69 +511,190 @@ export function enrichParsedInvoiceItems(rawItems = [], existingProducts = [], o
   const { mode = 'purchase' } = options || {};
 
   return (rawItems || []).map((item, index) => {
+    const lineIndex = Number(item.lineNumber) > 0 ? Number(item.lineNumber) : index + 1;
+    const rawQty =
+      item.quantity === null || item.quantity === undefined || item.quantity === ''
+        ? null
+        : Number(item.quantity);
+    const isQuantityMissing = rawQty === null || !Number.isFinite(rawQty) || rawQty <= 0;
+
+    const cleanField = (val) => {
+      if (val === null || val === undefined) return '';
+      const str = String(val).trim();
+      return /^(null|none|n\/a|\?|\.+|unreadable|unclear)$/i.test(str) ? '' : str;
+    };
+
+    const candidateNormName = cleanField(item.normalizedName);
+    const candidateProdName = cleanField(item.productName);
+    const candidateUrdu = cleanField(item.productNameUrdu);
+    const candidateTranscript = cleanField(item.rawUrduTranscript || item.originalText);
+
+    const isExplicitlyUnreadable =
+      item.isLineReadable === false ||
+      item.isUnreadable === true ||
+      (!candidateNormName && !candidateProdName && !candidateUrdu && !candidateTranscript);
+
+    if (isExplicitlyUnreadable) {
+      const unreadableRawUnit = cleanField(item.unit);
+      const unreadableUnit = unreadableRawUnit ? normalizeUnitName(unreadableRawUnit) || unreadableRawUnit : '';
+      return {
+        tempId: `item-${index}-${Date.now()}`,
+        lineIndex,
+        isUnreadable: true,
+        unreadableReason:
+          item.unreadableReason ||
+          `Line #${lineIndex} handwriting could not be read reliably — please fill or select manually.`,
+        originalText: candidateTranscript,
+        rawUrduTranscript: candidateTranscript,
+        normalizedName: '',
+        productName: '',
+        productNameUrdu: candidateUrdu || '',
+        brand: '',
+        variant: '',
+        packSize: '',
+        isAmountOrder: Boolean(item.isAmountOrder),
+        requestedAmount: Number(item.requestedAmount) > 0 ? Number(item.requestedAmount) : null,
+        quantity: isQuantityMissing ? 1 : rawQty,
+        unit: unreadableUnit,
+        originalQuantity: isQuantityMissing ? 1 : rawQty,
+        originalUnit: unreadableRawUnit,
+        unitPrice: 0,
+        rateListPrice: 0,
+        isRateListPriceApplied: false,
+        lineTotal: 0,
+        multiplier: 1,
+        rateUnit: unreadableUnit || 'Piece',
+        perPieceRate: null,
+        totalPieces: null,
+        formulaText: '',
+        category: 'General Kiryana',
+        confidence: Number(item.confidence) || 0.15,
+        fieldConfidence: item.fieldConfidence || {
+          name: 0.1,
+          quantity: 0.2,
+          unit: 0.2,
+          unitPrice: 0,
+          lineTotal: 0,
+        },
+        warnings: [
+          `Line #${lineIndex} سمجھ نہیں آیا / Unclear — empty slot kept at line #${lineIndex} without guessing.`,
+        ],
+        alternatives: Array.isArray(item.alternatives) ? item.alternatives : [],
+        matchStatus: 'unreadable',
+        needsProductSelection: false,
+        candidateMatches: [],
+        matchedProductId: null,
+        matchedDisplayId: null,
+        matchedProductName: null,
+        matchedProductUrdu: '',
+        matchedProductUnit: null,
+        matchedProductVariations: [],
+        matchedProductStock: null,
+        isMatch: false,
+        needsReview: true,
+      };
+    }
+
+    const lookupName = candidateNormName || candidateProdName || candidateUrdu || candidateTranscript;
     const matchRes = matchProductToCatalog(
       {
         ...item,
-        productName: item.normalizedName || item.productName || item.originalText || '',
+        productName: lookupName,
       },
       existingProducts
     );
     const bestMatch = matchRes.status === 'matched' ? matchRes.product : null;
 
-    const rawQty = item.quantity === null || item.quantity === undefined || item.quantity === '' ? null : Number(item.quantity);
-    const isQuantityMissing = rawQty === null || !Number.isFinite(rawQty) || rawQty <= 0;
-    const quantity = isQuantityMissing ? 1 : rawQty;
+    let quantity = isQuantityMissing ? 1 : rawQty;
+    const rawUnit = cleanField(item.unit) || bestMatch?.unit || 'KG';
+    let normalizedUnit = normalizeUnitName(rawUnit) || rawUnit;
+    const isAmountOrder = Boolean(item.isAmountOrder) || normalizedUnit === 'Rs. Amount';
+    if (isAmountOrder) {
+      normalizedUnit = 'Rs. Amount';
+    }
 
-    const rawUnit = String(item.unit || bestMatch?.unit || 'KG').trim();
-    const normalizedUnit = normalizeUnitName(rawUnit) || rawUnit;
     const rateListPrice = bestMatch
       ? bestMatch.sellingPrice || bestMatch.pricePerUnit || bestMatch.salePrice || bestMatch.variations?.[0]?.price || 0
       : 0;
 
-    const normalizedName = (item.normalizedName || item.productName || item.originalText || `Item #${index + 1}`).trim();
-    const originalText = (item.originalText || item.productName || normalizedName).trim();
+    const normalizedName = (candidateNormName || candidateProdName || candidateTranscript || `Item #${lineIndex}`).trim();
+    const originalText = (candidateTranscript || normalizedName).trim();
 
     if (mode === 'sale_parchi') {
       let unitPrice = Number(item.unitPrice) || 0;
       let isRateListPriceApplied = false;
 
-      if (unitPrice <= 0 && rateListPrice > 0) {
+      if (isAmountOrder) {
+        const parsedAmount =
+          Number(item.requestedAmount) > 0
+            ? Number(item.requestedAmount)
+            : unitPrice > 0
+              ? unitPrice
+              : Number(item.lineTotal) > 0
+                ? Number(item.lineTotal)
+                : rawQty > 1
+                  ? rawQty
+                  : 0;
+        if (parsedAmount > 0) {
+          unitPrice = parsedAmount;
+          quantity = 1;
+        }
+      } else if (unitPrice <= 0 && rateListPrice > 0) {
         unitPrice = rateListPrice;
         isRateListPriceApplied = true;
       }
 
+      const effectiveUnitPrice = unitPrice > 0 ? unitPrice : 0;
       const unitType = bestMatch ? getProductUnitType(bestMatch) : null;
+      const normalizedMatchedUnit = bestMatch?.unit
+        ? normalizeUnitName(bestMatch.unit) || bestMatch.unit
+        : null;
+      const effectiveRateUnit =
+        item.rateUnit
+          ? normalizeUnitName(item.rateUnit) || item.rateUnit
+          : normalizedMatchedUnit ||
+            (['Dozen', 'Half Dozen', 'Piece'].includes(normalizedUnit) ? normalizedUnit : null);
+
       const calculated = calculateLinePrice({
-        pricePerUnit: unitPrice > 0 ? unitPrice : rateListPrice,
+        pricePerUnit: effectiveUnitPrice,
         quantity,
         unit: normalizedUnit,
         unitType,
-        baseUnit: bestMatch?.unit || null,
+        baseUnit: normalizedMatchedUnit,
+        rateUnit: effectiveRateUnit,
       });
 
-      const lineTotal =
-        Number(item.lineTotal) > 0 && !isRateListPriceApplied
-          ? Number(item.lineTotal)
-          : calculated.lineTotal;
+      // Never accept an ungrounded AI lineTotal when no unitPrice exists!
+      const lineTotal = effectiveUnitPrice > 0 ? calculated.lineTotal : 0;
 
       return {
         tempId: `item-${index}-${Date.now()}`,
+        lineIndex,
+        isUnreadable: false,
+        unreadableReason: null,
         originalText,
+        rawUrduTranscript: candidateTranscript,
         normalizedName,
         productName: normalizedName,
-        productNameUrdu: item.productNameUrdu || '',
+        productNameUrdu: candidateUrdu || bestMatch?.nameUrdu || '',
         brand: item.brand || bestMatch?.brand || '',
         variant: item.variant || bestMatch?.variant || '',
         packSize: item.packSize || bestMatch?.packSize || '',
+        isAmountOrder,
+        requestedAmount: isAmountOrder ? effectiveUnitPrice : null,
         quantity,
         unit: normalizedUnit,
         originalQuantity: quantity,
         originalUnit: rawUnit,
-        unitPrice: unitPrice > 0 ? unitPrice : rateListPrice,
+        unitPrice: effectiveUnitPrice,
         rateListPrice,
         isRateListPriceApplied,
         lineTotal,
         multiplier: 1,
+        rateUnit: calculated.rateUnit || effectiveRateUnit || normalizedUnit,
+        perPieceRate: calculated.perPieceRate ?? null,
+        totalPieces: calculated.totalPieces ?? null,
+        formulaText: effectiveUnitPrice > 0 ? calculated.formulaText : '',
         category: item.category || bestMatch?.category || 'General Kiryana',
         confidence: item.confidence || 0.9,
         fieldConfidence: item.fieldConfidence || {},
@@ -566,7 +724,11 @@ export function enrichParsedInvoiceItems(rawItems = [], existingProducts = [], o
         matchedProductVariations: bestMatch ? bestMatch.variations || [] : [],
         matchedProductStock: bestMatch ? bestMatch.currentStock : null,
         isMatch: !!bestMatch,
-        needsReview: !bestMatch || matchRes.status === 'ambiguous' || (item.confidence && item.confidence < 0.75),
+        needsReview:
+          (!bestMatch && !isAmountOrder) ||
+          matchRes.status === 'ambiguous' ||
+          effectiveUnitPrice <= 0 ||
+          (item.confidence && item.confidence < 0.75),
       };
     }
 
@@ -692,11 +854,14 @@ export async function parseInvoiceImages(imageFiles, options = {}) {
 
   const filter = { isArchived: { $ne: true }, isMerged: { $ne: true } };
   if (shopId) filter.shopId = shopId;
-  const existingProducts = await Product.find(filter).lean();
+  const existingProducts = await Product.find(filter).select(CATALOG_DIGEST_PROJECTION).lean();
 
   const digest = buildCatalogDigest(existingProducts, { includePrice: mode === 'sale_parchi' });
   const prompt = buildInvoicePrompt(digest, { mode });
-  const { parsed: parsedInvoice, modelUsed } = await callGeminiVision(prompt, imageFiles);
+  const { parsed: parsedInvoice, modelUsed } = await callGeminiVision(prompt, imageFiles, {
+    thinkingBudget: mode === 'sale_parchi' ? 256 : 512,
+    mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+  });
 
   const enrichedItems = enrichParsedInvoiceItems(parsedInvoice.items || [], existingProducts, { mode });
   const validation = validateExtractedInvoiceMath(parsedInvoice, enrichedItems);

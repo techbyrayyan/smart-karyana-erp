@@ -48,8 +48,10 @@ export function convertToGrams(quantity, unit = 'KG') {
   const norm = normalizeUnitName(unit);
   if (norm === 'Gram') return q;
   if (norm === 'MG') return q * 0.001;
+  if (norm === 'Half Pao') return q * 125;
   if (norm === 'Pao') return q * 250;
   if (norm === 'Half KG') return q * 500;
+  if (norm === 'Three Pao') return q * 750;
   if (norm === 'Maund') return q * 40000;
   if (norm === 'KG') return q * 1000;
   return q * 1000;
@@ -79,11 +81,40 @@ export function calculateLinePrice({
   unit = 'KG',
   unitType = null,
   baseUnit = null,
+  rateUnit = null,
 }) {
   const basePrice = Number(pricePerUnit) || 0;
   const qty = Number(quantity) || 0;
   const normUnit = normalizeUnitName(unit) || unit || 'Piece';
   const dim = getUnitDimension(normUnit);
+
+  // Pakistani Kiryana rupee-amount order (e.g., "150 ثابت گرم مصالحہ", "200 روپے کالی مرچیں")
+  if (dim === 'amount' || normUnit === 'Rs. Amount') {
+    const amountUnitPrice = basePrice > 0 ? basePrice : qty;
+    const multiplier = basePrice > 0 && qty > 0 ? qty : 1;
+    const lineTotal = roundAmount(multiplier * amountUnitPrice, 2);
+
+    return {
+      lineTotal,
+      unitPrice: amountUnitPrice,
+      unitType: 'piece',
+      dimension: 'amount',
+      grams: null,
+      ml: null,
+      kgEquivalent: null,
+      literEquivalent: null,
+      baseEquivalent: multiplier,
+      totalPieces: null,
+      perPieceRate: null,
+      rateUnit: 'Rs. Amount',
+      displayQuantity: multiplier === 1 ? `Rs. ${lineTotal}` : `${multiplier} × Rs. ${amountUnitPrice}`,
+      displayUnit: 'Rs. Amount',
+      formulaText:
+        multiplier === 1
+          ? `Rs. ${lineTotal} (Amount order)`
+          : `${multiplier} × Rs. ${amountUnitPrice} = Rs. ${lineTotal}`,
+    };
+  }
 
   // Volume calculation (strictly separate from weight/grams!)
   if (dim === 'volume' || (baseUnit && getUnitDimension(baseUnit) === 'volume')) {
@@ -148,13 +179,61 @@ export function calculateLinePrice({
     };
   }
 
-  // Piece-based (Piece, Packet, Box, Dozen, etc.) — handle Dozen <-> Piece if baseUnit is known
+  // Piece-based (Piece, Half Dozen, Dozen, Packet, Box, etc.)
+  // Explicitly derive 1-piece rate when pricing Dozen / Half Dozen so all fractions stay exact.
+  const PIECE_MULTIPLIERS = {
+    Piece: 1,
+    'Half Dozen': 6,
+    Dozen: 12,
+  };
+  const explicitRateUnit = rateUnit ? normalizeUnitName(rateUnit) || rateUnit : null;
+  const normalizedBaseUnit = baseUnit ? normalizeUnitName(baseUnit) || baseUnit : null;
+  const effectiveRateUnit =
+    explicitRateUnit ||
+    normalizedBaseUnit ||
+    (PIECE_MULTIPLIERS[normUnit] ? normUnit : 'Piece');
+
+  if (PIECE_MULTIPLIERS[normUnit] && PIECE_MULTIPLIERS[effectiveRateUnit]) {
+    const orderPiecesPerUnit = PIECE_MULTIPLIERS[normUnit];
+    const ratePiecesPerUnit = PIECE_MULTIPLIERS[effectiveRateUnit];
+    const totalPieces = roundAmount(qty * orderPiecesPerUnit, 4);
+    const exactPerPieceRate = basePrice / ratePiecesPerUnit;
+    const perPieceRate = roundAmount(exactPerPieceRate, 2);
+    const effectiveQty = roundAmount(totalPieces / ratePiecesPerUnit, 6);
+    const lineTotal = roundAmount((totalPieces * basePrice) / ratePiecesPerUnit, 2);
+
+    const formulaText =
+      effectiveRateUnit === 'Dozen'
+        ? `${qty} ${normUnit} (${totalPieces} pcs × Rs. ${perPieceRate}/pc from Rs. ${basePrice}/Dozen) = Rs. ${lineTotal}`
+        : effectiveRateUnit === 'Half Dozen'
+          ? `${qty} ${normUnit} (${totalPieces} pcs × Rs. ${perPieceRate}/pc from Rs. ${basePrice}/Half Dozen) = Rs. ${lineTotal}`
+          : `${totalPieces} pcs × Rs. ${perPieceRate}/pc = Rs. ${lineTotal}`;
+
+    return {
+      lineTotal,
+      unitPrice: basePrice,
+      unitType: 'piece',
+      dimension: 'count',
+      grams: null,
+      ml: null,
+      kgEquivalent: null,
+      literEquivalent: null,
+      baseEquivalent: effectiveQty,
+      totalPieces,
+      perPieceRate,
+      rateUnit: effectiveRateUnit,
+      displayQuantity: `${qty} ${normUnit}`,
+      displayUnit: effectiveRateUnit,
+      formulaText,
+    };
+  }
+
   let effectiveQty = qty;
-  if (baseUnit) {
+  if (normalizedBaseUnit) {
     const conv = resolveUnitConversion({
       quantity: qty,
       invoiceUnit: normUnit,
-      targetBaseUnit: normalizeUnitName(baseUnit) || baseUnit,
+      targetBaseUnit: normalizedBaseUnit,
     });
     if (conv.ok) {
       effectiveQty = conv.baseQuantity;
@@ -172,8 +251,11 @@ export function calculateLinePrice({
     kgEquivalent: null,
     literEquivalent: null,
     baseEquivalent: effectiveQty,
+    totalPieces: null,
+    perPieceRate: null,
+    rateUnit: effectiveRateUnit,
     displayQuantity: `${qty} ${normUnit || 'Piece'}`,
-    displayUnit: baseUnit || normUnit || 'Piece',
+    displayUnit: normalizedBaseUnit || normUnit || 'Piece',
     formulaText: `${effectiveQty} × Rs. ${basePrice} = Rs. ${lineTotal}`,
   };
 }

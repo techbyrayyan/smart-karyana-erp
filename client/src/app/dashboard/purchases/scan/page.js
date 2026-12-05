@@ -187,21 +187,24 @@ export default function AiScanPage() {
       formData.append('mode', 'purchase');
       const collectedWarnings = [];
 
-      for (const page of selectedPages) {
-        if (page.isPdf) {
-          formData.append('invoiceImages', page.originalFile);
-        } else {
+      const processedPages = await Promise.all(
+        selectedPages.map(async (page) => {
+          if (page.isPdf) {
+            return { file: page.originalFile, warnings: [] };
+          }
           const { processedFile, diagnostics } = await preprocessInvoiceImage(page.originalFile, {
-            maxWidth: 2048,
-            quality: 0.9,
+            maxWidth: 1440,
+            quality: 0.8,
             rotationDeg: page.rotationDeg,
             enhanceContrast: true,
           });
-          if (diagnostics?.warnings?.length) {
-            collectedWarnings.push(...diagnostics.warnings);
-          }
-          formData.append('invoiceImages', processedFile);
-        }
+          return { file: processedFile, warnings: diagnostics?.warnings || [] };
+        })
+      );
+
+      for (const entry of processedPages) {
+        if (entry.warnings.length) collectedWarnings.push(...entry.warnings);
+        formData.append('invoiceImages', entry.file);
       }
 
       setImageWarnings([...new Set(collectedWarnings)]);

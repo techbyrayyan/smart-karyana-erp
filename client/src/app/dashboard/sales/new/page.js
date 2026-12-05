@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import MobileAppShell from '../../../../components/layout/MobileAppShell';
@@ -40,11 +40,9 @@ export default function NewSalePage() {
   const { t, language } = useLanguage();
   const { profile } = useAuth();
 
-  // Search & Products
+  // Search & Products (loaded once cleanly and filtered instantaneously in memory)
   const [productSearch, setProductSearch] = useState('');
-  const [products, setProducts] = useState([]);
   const [allCatalogProducts, setAllCatalogProducts] = useState([]);
-  const [outOfStockProducts, setOutOfStockProducts] = useState([]);
   const [showOutOfStock, setShowOutOfStock] = useState(false);
   const [finishedAlertItems, setFinishedAlertItems] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -52,8 +50,8 @@ export default function NewSalePage() {
   const [selectedProduct, setSelectedProduct] = useState(null); // for variation selection modal
   const [cart, setCart] = useState([]);
 
-  // Customers
-  const [customers, setCustomers] = useState([]);
+  // Customers (loaded once cleanly and filtered instantaneously in memory)
+  const [allCustomers, setAllCustomers] = useState([]);
   const [selectedCustomer, setSelectedCustomer] = useState(null);
   const [isWalkIn, setIsWalkIn] = useState(true);
   const [customerSearch, setCustomerSearch] = useState('');
@@ -165,36 +163,125 @@ export default function NewSalePage() {
   const receiptFileRef = React.useRef(null);
   const receiptCameraRef = React.useRef(null);
 
-  // Helper to convert scanned items to cart items (supports mass, volume Liter/ML, and piece units safely)
+  const PARCHI_UNIT_OPTIONS = [
+    'KG',
+    'Half KG',
+    'Pao',
+    'Half Pao',
+    'Three Pao',
+    'Gram',
+    'MG',
+    'Maund',
+    'Liter',
+    'ML',
+    'Piece',
+    'Packet',
+    'Dozen',
+    'Half Dozen',
+    'Box',
+    'Peti',
+    'Bori',
+    'Rs. Amount',
+  ];
+
+  // Recompute a single scanned row consistently using live unit & Dozen/Piece conversion math
+  const recalcScannedRow = (current, overrides = {}) => {
+    const merged = { ...current, ...overrides };
+    const rawPrice = Number(merged.unitPrice);
+    const price = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0;
+    const rawQty = Number(merged.quantity);
+    const quantity = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 1;
+    const rawUnitStr = String(merged.unit || merged.matchedProductUnit || 'KG').trim();
+    const unit = normalizeUnitName(rawUnitStr) || rawUnitStr || 'KG';
+    const matchedUnit = merged.matchedProductUnit
+      ? normalizeUnitName(merged.matchedProductUnit) || merged.matchedProductUnit
+      : null;
+    const isCountUnit = ['Dozen', 'Half Dozen', 'Piece'].includes(unit);
+    const rateUnit = merged.rateUnit
+      ? normalizeUnitName(merged.rateUnit) || merged.rateUnit
+      : matchedUnit || (isCountUnit ? unit : null);
+
+    const calc = calculateLinePrice({
+      pricePerUnit: price,
+      quantity,
+      unit,
+      baseUnit: matchedUnit,
+      rateUnit,
+    });
+
+    return {
+      ...merged,
+      quantity,
+      unit,
+      unitPrice: price,
+      rateUnit: calc.rateUnit || rateUnit || unit,
+      perPieceRate: calc.perPieceRate ?? null,
+      totalPieces: calc.totalPieces ?? null,
+      formulaText: price > 0 ? calc.formulaText : '',
+      lineTotal: price > 0 ? calc.lineTotal : 0,
+    };
+  };
+
+  // Helper to convert scanned items to cart items (supports mass, volume, Dozen/Piece, and Rs. Amount orders)
   const buildCartFromScannedItems = (items) => {
     return items
-      .filter((item) => item._selected !== false)
+      .filter((item) => {
+        if (item._selected === false) return false;
+        const hasName = Boolean((item.matchedProductName || item.productName || '').trim());
+        return !(item.isUnreadable && !hasName);
+      })
       .map((item) => {
         const unitPrice = Number(item.unitPrice) || Number(item.rateListPrice) || 0;
         const quantity = Number(item.quantity) || 1;
         const rawUnit = normalizeUnitName(item.unit || 'KG') || item.unit || 'KG';
         const dim = getUnitDimension(rawUnit);
-        const targetBaseUnit =
-          normalizeUnitName(item.matchedProductUnit || '') ||
-          (dim === 'volume' ? 'Liter' : dim === 'mass' ? 'KG' : rawUnit);
+        const matchedUnit = item.matchedProductUnit
+          ? normalizeUnitName(item.matchedProductUnit) || item.matchedProductUnit
+          : null;
+        const isCountUnit = ['Dozen', 'Half Dozen', 'Piece'].includes(rawUnit);
+        const effectiveRateUnit = item.rateUnit
+          ? normalizeUnitName(item.rateUnit) || item.rateUnit
+          : matchedUnit || (isCountUnit ? rawUnit : null);
 
-        const conv = resolveUnitConversion({
-          quantity,
-          invoiceUnit: rawUnit,
-          targetBaseUnit,
-          productVariations: item.matchedProductVariations || [],
-        });
+        const targetBaseUnit =
+          dim === 'amount'
+            ? 'Rs. Amount'
+            : dim === 'volume'
+              ? matchedUnit && getUnitDimension(matchedUnit) === 'volume'
+                ? matchedUnit
+                : 'Liter'
+              : dim === 'mass'
+                ? matchedUnit && getUnitDimension(matchedUnit) === 'mass'
+                  ? matchedUnit
+                  : 'KG'
+                : effectiveRateUnit || matchedUnit || rawUnit;
+
+        const conv =
+          dim === 'amount'
+            ? { ok: true, baseQuantity: quantity }
+            : resolveUnitConversion({
+                quantity,
+                invoiceUnit: rawUnit,
+                targetBaseUnit,
+                productVariations: item.matchedProductVariations || [],
+              });
 
         const baseQty = conv.ok ? conv.baseQuantity : quantity;
         const calc = calculateLinePrice({
           pricePerUnit: unitPrice,
           quantity,
           unit: rawUnit,
-          baseUnit: targetBaseUnit,
+          baseUnit: matchedUnit,
+          rateUnit: effectiveRateUnit,
         });
 
-        const lineTotal = Number(item.lineTotal) > 0 ? Number(item.lineTotal) : calc.lineTotal;
-        const displayName = `${quantity} ${rawUnit}`;
+        const lineTotal = unitPrice > 0 ? calc.lineTotal : 0;
+        const displayName =
+          dim === 'amount'
+            ? `Rs. ${unitPrice > 0 ? lineTotal : quantity} worth`
+            : calc.totalPieces && (rawUnit === 'Dozen' || rawUnit === 'Half Dozen' || effectiveRateUnit === 'Dozen')
+              ? `${quantity} ${rawUnit} (${calc.totalPieces} pcs @ Rs. ${calc.perPieceRate ?? unitPrice}/pc)`
+              : `${quantity} ${rawUnit}`;
 
         return {
           product: item.matchedProductId || null,
@@ -213,15 +300,15 @@ export default function NewSalePage() {
       });
   };
 
-  // High-resolution contrast-enhanced preprocessing for handwritten Urdu parchis on notebook paper
+  // Fast crisp preprocessing (~1440px, quality 0.80) for handwritten Urdu parchis on notebook paper
   const compressImageFast = async (file) => {
     if (!file || !file.type || !file.type.startsWith('image/')) return file;
     const processed = await preprocessInvoiceImage(file, {
-      maxDimension: 2048,
-      quality: 0.9,
+      maxWidth: 1440,
+      quality: 0.8,
       enhanceContrast: true,
     });
-    return processed?.file || file;
+    return processed?.processedFile || file;
   };
 
   // Handle receipt image selection (camera or gallery) with instant compression
@@ -266,14 +353,18 @@ export default function NewSalePage() {
 
       const res = await aiInvoiceApi.scanInvoice(formData);
       if (res.success && res.data && res.data.items) {
-        const items = res.data.items.map((item, idx) => ({
-          ...item,
-          _selected: true,
-          _editingPrice: false,
-        }));
+        const items = res.data.items.map((item, idx) => {
+          const isBlankUnreadable = Boolean(item.isUnreadable) && !(item.productName || '').trim();
+          return {
+            ...item,
+            lineIndex: item.lineIndex || idx + 1,
+            _selected: !isBlankUnreadable,
+            _editingPrice: false,
+          };
+        });
         setReceiptScannedItems(items);
 
-        // Auto populate cart immediately so bill is ready on scan!
+        // Auto populate cart immediately with readable items so bill is ready on scan!
         const autoCartItems = buildCartFromScannedItems(items);
         setCart(autoCartItems);
       } else {
@@ -304,63 +395,73 @@ export default function NewSalePage() {
     });
   };
 
-  // Update scanned item price manually (using unit conversion when unit differs from base)
-  const updateScannedItemPrice = (idx, newPrice) => {
+  // Shared immutable updater for scanned parchi rows
+  const updateScannedRow = (idx, updater) => {
     setReceiptScannedItems((prev) => {
       const copy = [...prev];
-      const current = copy[idx];
-      const price = Number(newPrice) || 0;
-      const quantity = Number(current.quantity) || 1;
-      const calc = calculateLinePrice({
-        pricePerUnit: price,
-        quantity,
-        unit: normalizeUnitName(current.unit || 'KG') || current.unit || 'KG',
-        baseUnit: normalizeUnitName(current.matchedProductUnit || '') || null,
-      });
-      copy[idx] = {
-        ...current,
-        unitPrice: price,
-        lineTotal: calc.lineTotal,
-      };
+      copy[idx] = updater(copy[idx]);
       const updatedCart = buildCartFromScannedItems(copy);
       setCart(updatedCart);
       return copy;
     });
   };
 
-  // Update scanned item quantity cleanly
-  const updateScannedItemQty = (idx, newQty) => {
-    setReceiptScannedItems((prev) => {
-      const copy = [...prev];
-      const current = copy[idx];
-      const quantity = Math.max(0.01, Number(newQty) || 0);
-      const price = Number(current.unitPrice) || Number(current.rateListPrice) || 0;
-      const calc = calculateLinePrice({
-        pricePerUnit: price,
-        quantity,
-        unit: normalizeUnitName(current.unit || 'KG') || current.unit || 'KG',
-        baseUnit: normalizeUnitName(current.matchedProductUnit || '') || null,
+  const updateScannedItemName = (idx, newName) => {
+    updateScannedRow(idx, (current) => {
+      const cleaned = newName;
+      const hasText = Boolean(cleaned.trim());
+      return recalcScannedRow(current, {
+        productName: cleaned,
+        normalizedName: cleaned,
+        isUnreadable: !hasText && !current.matchedProductId,
+        _selected: hasText || Boolean(current.matchedProductId),
       });
-      copy[idx] = {
-        ...current,
-        quantity,
-        lineTotal: calc.lineTotal,
-      };
-      const updatedCart = buildCartFromScannedItems(copy);
-      setCart(updatedCart);
-      return copy;
     });
+  };
+
+  const updateScannedItemPrice = (idx, newPrice) => {
+    updateScannedRow(idx, (current) =>
+      recalcScannedRow(current, { unitPrice: Number(newPrice) || 0, isRateListPriceApplied: false })
+    );
+  };
+
+  const updateScannedItemQty = (idx, newQty) => {
+    updateScannedRow(idx, (current) => {
+      const parsedQty = Number(newQty);
+      const safeQty = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 0.01;
+      return recalcScannedRow(current, { quantity: safeQty });
+    });
+  };
+
+  const updateScannedItemUnit = (idx, newUnit) => {
+    updateScannedRow(idx, (current) => {
+      const norm = normalizeUnitName(newUnit) || newUnit;
+      const nextRateUnit =
+        current.matchedProductUnit
+          ? normalizeUnitName(current.matchedProductUnit) || current.matchedProductUnit
+          : ['Dozen', 'Half Dozen', 'Piece'].includes(norm)
+            ? norm
+            : null;
+      return recalcScannedRow(current, {
+        unit: norm,
+        rateUnit: nextRateUnit,
+        isAmountOrder: norm === 'Rs. Amount',
+      });
+    });
+  };
+
+  const updateScannedItemRateUnit = (idx, newRateUnit) => {
+    updateScannedRow(idx, (current) =>
+      recalcScannedRow(current, { rateUnit: normalizeUnitName(newRateUnit) || newRateUnit })
+    );
   };
 
   // Link unmatched or ambiguous scanned parchi row to a store product
   const linkScannedItemToProduct = (idx, prodId) => {
     const prod = allCatalogProducts.find((p) => String(p._id) === String(prodId));
-    setReceiptScannedItems((prev) => {
-      const copy = [...prev];
-      const current = copy[idx];
+    updateScannedRow(idx, (current) => {
       if (!prod) {
-        copy[idx] = {
-          ...current,
+        return recalcScannedRow(current, {
           matchedProductId: null,
           matchedDisplayId: null,
           matchedProductName: null,
@@ -369,36 +470,33 @@ export default function NewSalePage() {
           matchedProductVariations: [],
           matchedProductStock: null,
           isMatch: false,
-          matchStatus: 'new',
-        };
-      } else {
-        const sellPrice = Number(prod.sellingPrice || prod.pricePerUnit || prod.salePrice || prod.variations?.[0]?.price || 0);
-        const calc = calculateLinePrice({
-          pricePerUnit: sellPrice,
-          quantity: Number(current.quantity) || 1,
-          unit: normalizeUnitName(current.unit || prod.unit || 'KG') || current.unit || 'KG',
-          baseUnit: normalizeUnitName(prod.unit || '') || null,
+          matchStatus: current.isUnreadable ? 'unreadable' : 'new',
         });
-        copy[idx] = {
-          ...current,
-          matchedProductId: prod._id,
-          matchedDisplayId: prod.productId || null,
-          matchedProductName: prod.name,
-          matchedProductUrdu: prod.nameUrdu || '',
-          matchedProductUnit: prod.unit,
-          matchedProductVariations: prod.variations || [],
-          matchedProductStock: prod.currentStock,
-          unitPrice: sellPrice,
-          rateListPrice: sellPrice,
-          isRateListPriceApplied: true,
-          lineTotal: calc.lineTotal,
-          isMatch: true,
-          matchStatus: 'matched',
-        };
       }
-      const updatedCart = buildCartFromScannedItems(copy);
-      setCart(updatedCart);
-      return copy;
+      const sellPrice = Number(prod.sellingPrice || prod.pricePerUnit || prod.salePrice || prod.variations?.[0]?.price || 0);
+      const matchedUnit = normalizeUnitName(prod.unit || 'KG') || prod.unit || 'KG';
+      const fallbackOrderUnit = current.unit || matchedUnit;
+      return recalcScannedRow(current, {
+        productName: current.productName?.trim() ? current.productName : prod.name,
+        normalizedName: current.normalizedName?.trim() ? current.normalizedName : prod.name,
+        productNameUrdu: current.productNameUrdu || prod.nameUrdu || '',
+        isUnreadable: false,
+        _selected: true,
+        unit: fallbackOrderUnit,
+        matchedProductId: prod._id,
+        matchedDisplayId: prod.productId || null,
+        matchedProductName: prod.name,
+        matchedProductUrdu: prod.nameUrdu || '',
+        matchedProductUnit: prod.unit,
+        matchedProductVariations: prod.variations || [],
+        matchedProductStock: prod.currentStock,
+        unitPrice: sellPrice,
+        rateListPrice: sellPrice,
+        rateUnit: matchedUnit,
+        isRateListPriceApplied: true,
+        isMatch: true,
+        matchStatus: 'matched',
+      });
     });
   };
 
@@ -407,70 +505,82 @@ export default function NewSalePage() {
   const [completedSale, setCompletedSale] = useState(null);
   const [error, setError] = useState('');
 
-  // Fetch categories & full catalog list for quick scanned parchi matching
-  useEffect(() => {
-    const fetchCategories = async () => {
-      try {
-        const res = await categoryApi.getAll();
-        if (res.success && res.categories) {
-          setCategories(res.categories || []);
-        }
-      } catch (e) {}
-    };
-    const fetchFullCatalog = async () => {
-      try {
-        const res = await productApi.getAll({ includeOutOfStock: 'true' });
-        if (res.success && Array.isArray(res.products)) {
-          setAllCatalogProducts(res.products);
-        }
-      } catch (e) {}
-    };
-    fetchCategories();
-    fetchFullCatalog();
-  }, []);
-
-  const loadPosProducts = useCallback(async () => {
+  const refreshCatalog = useCallback(async () => {
     try {
-      const params = {};
-      if (productSearch) params.search = productSearch;
-      if (selectedCategory && selectedCategory !== 'All') params.category = selectedCategory;
-
-      const res = await productApi.getAll(params);
-      if (res.success) {
-        const list = res.products || [];
-        setProducts(list);
-        // If active search yields 0 items, also check out_of_stock so cashier clearly sees finished items
-        if (list.length === 0 || showOutOfStock) {
-          const outParams = { stockStatus: 'out_of_stock' };
-          if (productSearch) outParams.search = productSearch;
-          if (selectedCategory && selectedCategory !== 'All') outParams.category = selectedCategory;
-          const outRes = await productApi.getAll(outParams);
-          if (outRes.success) setOutOfStockProducts(outRes.products || []);
-        } else {
-          setOutOfStockProducts([]);
-        }
+      const res = await productApi.getAll({ includeOutOfStock: 'true' });
+      if (res.success && Array.isArray(res.products)) {
+        setAllCatalogProducts(res.products);
+        return res.products;
       }
     } catch (e) {}
-  }, [productSearch, selectedCategory, showOutOfStock]);
+    return null;
+  }, []);
 
-  // Fetch products matching search & category
+  // Load categories, full product catalog, and customers in ONE parallel burst (eliminates redundant fetches)
   useEffect(() => {
-    const delay = setTimeout(loadPosProducts, 150);
-    return () => clearTimeout(delay);
-  }, [loadPosProducts]);
-
-  // Fetch customers
-  useEffect(() => {
-    const fetchCustomers = async () => {
-      try {
-        const res = await customerApi.getAll({ search: customerSearch });
-        if (res.success) {
-          setCustomers(res.customers || []);
-        }
-      } catch (e) {}
+    let mounted = true;
+    Promise.allSettled([
+      categoryApi.getAll(),
+      productApi.getAll({ includeOutOfStock: 'true' }),
+      customerApi.getAll(),
+    ]).then(([catRes, prodRes, custRes]) => {
+      if (!mounted) return;
+      if (catRes.status === 'fulfilled' && catRes.value?.success) {
+        setCategories(catRes.value.categories || []);
+      }
+      if (prodRes.status === 'fulfilled' && prodRes.value?.success) {
+        setAllCatalogProducts(prodRes.value.products || []);
+      }
+      if (custRes.status === 'fulfilled' && custRes.value?.success) {
+        setAllCustomers(custRes.value.customers || []);
+      }
+    });
+    return () => {
+      mounted = false;
     };
-    fetchCustomers();
-  }, [customerSearch]);
+  }, []);
+
+  // Instant 0ms local filtering for POS products & out-of-stock shelf (no DB roundtrip on keystrokes/tabs)
+  const { products, outOfStockProducts } = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    const catFilter = selectedCategory && selectedCategory !== 'All' ? selectedCategory : null;
+
+    const matching = allCatalogProducts.filter((p) => {
+      if (catFilter && p.category !== catFilter) return false;
+      if (!q) return true;
+      return (
+        (p.name && p.name.toLowerCase().includes(q)) ||
+        (p.nameUrdu && p.nameUrdu.toLowerCase().includes(q)) ||
+        (p.category && p.category.toLowerCase().includes(q)) ||
+        (p.brand && p.brand.toLowerCase().includes(q)) ||
+        (p.variant && p.variant.toLowerCase().includes(q))
+      );
+    });
+
+    const inStock = [];
+    const outStock = [];
+    for (const p of matching) {
+      if ((Number(p.currentStock) || 0) > 0) inStock.push(p);
+      else outStock.push(p);
+    }
+
+    return {
+      products: inStock,
+      outOfStockProducts: inStock.length === 0 || showOutOfStock ? outStock : [],
+    };
+  }, [allCatalogProducts, productSearch, selectedCategory, showOutOfStock]);
+
+  // Instant 0ms local filtering for customer search
+  const customers = useMemo(() => {
+    const q = customerSearch.trim().toLowerCase();
+    if (!q) return allCustomers;
+    return allCustomers.filter(
+      (c) =>
+        (c.name && c.name.toLowerCase().includes(q)) ||
+        (c.phone && c.phone.toLowerCase().includes(q)) ||
+        (c.address && c.address.toLowerCase().includes(q))
+    );
+  }, [allCustomers, customerSearch]);
 
   // Add Item to Cart with chosen variation
   const addItemToCart = (product, variation) => {
@@ -547,6 +657,7 @@ export default function NewSalePage() {
         phone: newCustomerPhone.trim(),
       });
       if (res.success && res.customer) {
+        setAllCustomers((prev) => [res.customer, ...prev]);
         setSelectedCustomer(res.customer);
         setIsWalkIn(false);
         setShowCustomerModal(false);
@@ -586,18 +697,16 @@ export default function NewSalePage() {
       const res = await saleApi.create(payload);
       if (res.success && res.sale) {
         setCompletedSale(res.sale);
-        // Refresh POS inventory immediately and check if any sold item hit Out of Stock (0)
-        try {
-          await loadPosProducts();
-          const outRes = await productApi.getAll({ stockStatus: 'out_of_stock' });
-          if (outRes.success && Array.isArray(outRes.products)) {
+        setFinishedAlertItems([]);
+        // Refresh full catalog once in background (no second request!) to sync stock & out-of-stock banner
+        refreshCatalog().then((latestCatalog) => {
+          if (Array.isArray(latestCatalog)) {
             const soldIds = new Set((res.sale.items || []).map((it) => String(it.product || '')));
-            const newlyOut = outRes.products.filter((p) => soldIds.has(String(p._id)));
-            setFinishedAlertItems(newlyOut);
+            setFinishedAlertItems(
+              latestCatalog.filter((p) => (Number(p.currentStock) || 0) <= 0 && soldIds.has(String(p._id)))
+            );
           }
-        } catch {
-          setFinishedAlertItems([]);
-        }
+        });
       } else {
         throw new Error(res.message || 'Failed to complete sale');
       }
@@ -642,7 +751,7 @@ export default function NewSalePage() {
                 clearReceiptImages();
                 setReceiptScannedItems([]);
                 setReceiptMode(true);
-                loadPosProducts();
+                refreshCatalog();
               }}
               className="text-xs bg-kiryana-freshGreen text-white font-bold py-1.5 px-3 rounded-xl shadow-sm"
             >
@@ -871,61 +980,97 @@ export default function NewSalePage() {
                     </button>
                   </div>
 
-                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                  <div className="space-y-2 max-h-80 overflow-y-auto">
                     {receiptScannedItems.map((item, idx) => {
                       const hasMatch = item.isMatch && item.matchedProductName;
+                      const isBlankSlot = Boolean(item.isUnreadable) && !(item.productName || '').trim() && !hasMatch;
                       const price = Number(item.unitPrice) || Number(item.rateListPrice) || 0;
                       const quantity = Number(item.quantity) || 1;
-                      const total = Number(item.lineTotal) || Math.round((quantity * price + Number.EPSILON) * 100) / 100;
+                      const total = price > 0 ? Number(item.lineTotal) || 0 : 0;
+                      const normUnit = normalizeUnitName(item.unit || 'KG') || item.unit || 'KG';
+                      const isCountItem = ['Dozen', 'Half Dozen', 'Piece'].includes(normUnit) || ['Dozen', 'Half Dozen', 'Piece'].includes(normalizeUnitName(item.rateUnit || ''));
+                      const isAmountItem = normUnit === 'Rs. Amount' || Boolean(item.isAmountOrder);
 
                       return (
                         <div
                           key={item.tempId || idx}
                           className={`p-2.5 rounded-xl border transition-all ${
-                            item._selected
-                              ? hasMatch
-                                ? 'bg-emerald-50 border-emerald-200'
-                                : 'bg-amber-50 border-amber-200'
-                              : 'bg-gray-50 border-gray-200 opacity-60'
+                            isBlankSlot
+                              ? 'bg-red-50/70 border-dashed border-red-300'
+                              : item._selected
+                                ? hasMatch
+                                  ? 'bg-emerald-50 border-emerald-200'
+                                  : 'bg-amber-50 border-amber-200'
+                                : 'bg-gray-50 border-gray-200 opacity-60'
                           }`}
                         >
                           <div className="flex items-start gap-2">
                             {/* Selection checkbox */}
                             <button
                               type="button"
+                              disabled={isBlankSlot}
                               onClick={() => toggleScannedItemSelection(idx)}
                               className={`w-5 h-5 rounded-md border-2 flex items-center justify-center flex-shrink-0 mt-0.5 ${
-                                item._selected
+                                item._selected && !isBlankSlot
                                   ? 'bg-kiryana-freshGreen border-kiryana-darkGreen text-white'
                                   : 'bg-white border-gray-300'
                               }`}
                             >
-                              {item._selected && <Check className="w-3 h-3" />}
+                              {item._selected && !isBlankSlot && <Check className="w-3 h-3" />}
                             </button>
 
                             <div className="flex-1 min-w-0">
                               <div className="flex items-center justify-between gap-1">
-                                <span className="text-xs font-bold text-gray-900 truncate">
-                                  {item.productName}
-                                  {(item.productNameUrdu || item.matchedProductUrdu) ? (
-                                    <span className="font-urdu text-[11px] text-gray-600 ml-1.5">
-                                      ({item.matchedProductUrdu || item.productNameUrdu})
+                                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                  <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-gray-200/80 text-gray-700 flex-shrink-0">
+                                    #{item.lineIndex || idx + 1}
+                                  </span>
+                                  {isBlankSlot ? (
+                                    <input
+                                      type="text"
+                                      value={item.productName || ''}
+                                      onChange={(e) => updateScannedItemName(idx, e.target.value)}
+                                      placeholder="سمجھ نہیں آیا — خود نام لکھیں یا نیچے سے منتخب کریں"
+                                      className="flex-1 min-w-0 px-2 py-0.5 text-[11px] font-semibold border border-red-300 rounded bg-white text-gray-900 placeholder:text-red-400"
+                                    />
+                                  ) : (
+                                    <span className="text-xs font-bold text-gray-900 truncate">
+                                      {item.productName}
+                                      {(item.productNameUrdu || item.matchedProductUrdu) ? (
+                                        <span className="font-urdu text-[11px] text-gray-600 ml-1.5">
+                                          ({item.matchedProductUrdu || item.productNameUrdu})
+                                        </span>
+                                      ) : null}
                                     </span>
-                                  ) : null}
-                                </span>
-                                {hasMatch && (
+                                  )}
+                                </div>
+
+                                {isBlankSlot ? (
+                                  <span className="text-[8px] bg-red-100 text-red-700 px-1.5 py-0.5 rounded-full font-bold flex-shrink-0 ml-1">
+                                    ✗ Unclear • Khali Jaga
+                                  </span>
+                                ) : hasMatch ? (
                                   <span className="text-[8px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded-full font-bold flex-shrink-0 ml-1">
                                     ✓ Matched
                                   </span>
-                                )}
-                                {!hasMatch && (
+                                ) : isAmountItem ? (
+                                  <span className="text-[8px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded-full font-bold flex-shrink-0 ml-1">
+                                    Rs. Amount Order
+                                  </span>
+                                ) : (
                                   <span className="text-[8px] bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded-full font-bold flex-shrink-0 ml-1">
                                     ⚠ Select / Set Price
                                   </span>
                                 )}
                               </div>
 
-                              {item.originalText && item.originalText !== item.productName && (
+                              {isBlankSlot && item.unreadableReason && (
+                                <span className="text-[10px] text-red-600 block mt-0.5">
+                                  {item.unreadableReason}
+                                </span>
+                              )}
+
+                              {!isBlankSlot && item.originalText && item.originalText !== item.productName && (
                                 <span className="text-[10px] text-gray-500 font-urdu block truncate">
                                   Parchi: {item.originalText}
                                 </span>
@@ -954,44 +1099,79 @@ export default function NewSalePage() {
                                 </select>
                               )}
 
-                              <div className="flex items-center flex-wrap gap-2 mt-1.5 text-[10px] text-gray-600">
-                                <label className="flex items-center gap-1 font-bold">
-                                  <span>Qty:</span>
-                                  <input
-                                    type="number"
-                                    step="any"
-                                    value={item.quantity}
-                                    onChange={(e) => updateScannedItemQty(idx, e.target.value)}
-                                    className="w-14 px-1.5 py-0.5 text-[11px] border border-gray-300 rounded-md font-mono font-bold bg-white"
-                                  />
-                                  <span>{item.unit || ''}</span>
-                                </label>
-                                <span>×</span>
-                                <label className="flex items-center gap-1 font-bold text-kiryana-darkGreen">
-                                  <span>Rs.</span>
-                                  <input
-                                    type="number"
-                                    step="any"
-                                    value={price > 0 ? price : ''}
-                                    placeholder="Price"
-                                    onChange={(e) => updateScannedItemPrice(idx, e.target.value)}
-                                    className={`w-20 px-1.5 py-0.5 text-[11px] border rounded-md font-mono font-bold bg-white ${
-                                      price <= 0 ? 'border-amber-400 ring-1 ring-amber-200' : 'border-gray-300'
-                                    }`}
-                                  />
-                                </label>
-                                {item.isRateListPriceApplied && (
-                                  <span className="text-[8px] bg-blue-50 text-blue-600 px-1 py-0.5 rounded font-bold">
-                                    Rate List
-                                  </span>
-                                )}
-                              </div>
+                              {!isBlankSlot && (
+                                <div className="flex items-center flex-wrap gap-1.5 mt-1.5 text-[10px] text-gray-600">
+                                  <label className="flex items-center gap-1 font-bold">
+                                    <span>{isAmountItem ? 'Count:' : 'Qty:'}</span>
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      value={quantity}
+                                      onChange={(e) => updateScannedItemQty(idx, e.target.value)}
+                                      className="w-14 px-1.5 py-0.5 text-[11px] border border-gray-300 rounded-md font-mono font-bold bg-white"
+                                    />
+                                  </label>
+
+                                  <select
+                                    value={PARCHI_UNIT_OPTIONS.includes(normUnit) ? normUnit : 'KG'}
+                                    onChange={(e) => updateScannedItemUnit(idx, e.target.value)}
+                                    className="px-1.5 py-0.5 text-[10px] border border-gray-300 rounded-md font-bold bg-white text-gray-800"
+                                  >
+                                    {PARCHI_UNIT_OPTIONS.map((u) => (
+                                      <option key={u} value={u}>
+                                        {u}
+                                      </option>
+                                    ))}
+                                  </select>
+
+                                  <span>×</span>
+                                  <label className="flex items-center gap-1 font-bold text-kiryana-darkGreen">
+                                    <span>Rs.</span>
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      value={price > 0 ? price : ''}
+                                      placeholder={isAmountItem ? 'Amount' : 'Rate'}
+                                      onChange={(e) => updateScannedItemPrice(idx, e.target.value)}
+                                      className={`w-20 px-1.5 py-0.5 text-[11px] border rounded-md font-mono font-bold bg-white ${
+                                        price <= 0 ? 'border-amber-400 ring-1 ring-amber-200' : 'border-gray-300'
+                                      }`}
+                                    />
+                                  </label>
+
+                                  {isCountItem && !isAmountItem && (
+                                    <select
+                                      value={normalizeUnitName(item.rateUnit || 'Piece') || 'Piece'}
+                                      onChange={(e) => updateScannedItemRateUnit(idx, e.target.value)}
+                                      className="px-1.5 py-0.5 text-[10px] border border-indigo-200 rounded-md font-bold bg-indigo-50 text-indigo-700"
+                                      title="Rate Basis (Per Dozen or Per Piece)"
+                                    >
+                                      <option value="Piece">/ Piece</option>
+                                      <option value="Half Dozen">/ Half Dozen (6 pcs)</option>
+                                      <option value="Dozen">/ Dozen (12 pcs)</option>
+                                    </select>
+                                  )}
+
+                                  {item.isRateListPriceApplied && (
+                                    <span className="text-[8px] bg-blue-50 text-blue-600 px-1 py-0.5 rounded font-bold">
+                                      Rate List
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              {!isBlankSlot && item.perPieceRate && isCountItem && !isAmountItem && (
+                                <p className="text-[10px] text-indigo-700 font-semibold mt-1">
+                                  1 Piece = Rs. {item.perPieceRate.toFixed(2)} • {item.totalPieces} pcs
+                                  {price > 0 ? ` = Rs. ${total.toFixed(2)}` : ''}
+                                </p>
+                              )}
                             </div>
 
                             {/* Line Total */}
                             <div className="text-right flex-shrink-0">
                               <span className="text-xs font-black font-mono text-kiryana-darkGreen">
-                                Rs. {total > 0 ? total.toFixed(2) : '0.00'}
+                                {isBlankSlot ? '—' : `Rs. ${total > 0 ? total.toFixed(2) : '0.00'}`}
                               </span>
                             </div>
                           </div>
@@ -1006,7 +1186,7 @@ export default function NewSalePage() {
                       <div>
                         <span className="text-gray-600">Selected: </span>
                         <span className="font-bold text-gray-900">
-                          {receiptScannedItems.filter((i) => i._selected).length} / {receiptScannedItems.length} items
+                          {receiptScannedItems.filter((i) => i._selected && !(i.isUnreadable && !(i.productName || '').trim())).length} / {receiptScannedItems.length} lines
                         </span>
                       </div>
                       <div>
@@ -1014,13 +1194,18 @@ export default function NewSalePage() {
                         <span className="font-black font-mono text-kiryana-darkGreen text-sm">
                           Rs.{' '}
                           {receiptScannedItems
-                            .filter((i) => i._selected)
-                            .reduce((sum, i) => sum + (Number(i.lineTotal) || 0), 0)
+                            .filter((i) => i._selected && !(i.isUnreadable && !(i.productName || '').trim()))
+                            .reduce((sum, i) => sum + ((Number(i.unitPrice) || 0) > 0 ? (Number(i.lineTotal) || 0) : 0), 0)
                             .toFixed(2)}
                         </span>
                       </div>
                     </div>
-                    {receiptScannedItems.some((i) => !i.isMatch && i._selected) && (
+                    {receiptScannedItems.some((i) => i.isUnreadable && !(i.productName || '').trim()) && (
+                      <p className="text-[10px] text-red-700 mt-1">
+                        ✗ Kuch lines par handwriting samajh nahi aayi — unki khali jaga (# number ke sath) chhor di gayi hai taake koi ghalat item shamil na ho.
+                      </p>
+                    )}
+                    {receiptScannedItems.some((i) => !i.isMatch && !i.isUnreadable && i._selected) && (
                       <p className="text-[10px] text-amber-700 mt-1">
                         ⚠ Kuch items database mein match nahi hue. Unki price manually set karen ya unselect karen.
                       </p>
@@ -1031,12 +1216,12 @@ export default function NewSalePage() {
                   <button
                     type="button"
                     onClick={handleAddScannedItemsToCart}
-                    disabled={receiptScannedItems.filter((i) => i._selected).length === 0}
+                    disabled={receiptScannedItems.filter((i) => i._selected && !(i.isUnreadable && !(i.productName || '').trim())).length === 0}
                     className="w-full py-3 bg-kiryana-freshGreen hover:bg-kiryana-darkGreen text-white font-black text-xs rounded-xl shadow-lg flex items-center justify-center gap-2 transition-all active:scale-98 disabled:opacity-50"
                   >
                     <ShoppingCart className="w-4 h-4" />
                     <span>
-                      ✅ Add {receiptScannedItems.filter((i) => i._selected).length} Items to Cart
+                      ✅ Add {receiptScannedItems.filter((i) => i._selected && !(i.isUnreadable && !(i.productName || '').trim())).length} Items to Cart
                     </span>
                   </button>
                 </div>

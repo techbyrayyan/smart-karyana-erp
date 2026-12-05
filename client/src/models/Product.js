@@ -196,6 +196,8 @@ export function computeStockStatus({ currentStock = 0, minStockAlert = 5, isArch
 productSchema.index({ name: 'text', nameUrdu: 'text', category: 'text', variant: 'text', brand: 'text' });
 productSchema.index({ currentStock: 1, minStockAlert: 1 });
 productSchema.index({ isArchived: 1, isMerged: 1, stockStatus: 1 });
+productSchema.index({ shopId: 1, isArchived: 1, isMerged: 1, currentStock: 1, updatedAt: -1 });
+productSchema.index({ shopId: 1, isArchived: 1, isMerged: 1, productId: 1 });
 
 // Ensure sellingPrice, pricePerUnit, variations, and stockStatus are always synchronized
 productSchema.pre('save', async function () {

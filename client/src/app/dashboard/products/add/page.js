@@ -57,6 +57,7 @@ export default function AddProductPage() {
   };
 
   useEffect(() => {
+    router.prefetch('/dashboard/products');
     loadCategories();
   }, []);
 
@@ -207,7 +208,7 @@ export default function AddProductPage() {
         setAmbiguousCandidates([]);
         if (res.mergedIntoExisting) {
           setSuccessNotice(res.message || 'Existing product updated cleanly!');
-          setTimeout(() => router.push('/dashboard/products'), 1100);
+          setTimeout(() => router.push('/dashboard/products'), 450);
         } else {
           router.push('/dashboard/products');
         }

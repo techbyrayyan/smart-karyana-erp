@@ -51,6 +51,7 @@ export default function CustomerDetailPage() {
   };
 
   useEffect(() => {
+    router.prefetch('/dashboard/customers');
     if (params.id) {
       fetchCustomer();
     }

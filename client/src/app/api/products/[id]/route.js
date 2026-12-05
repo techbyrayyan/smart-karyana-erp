@@ -21,7 +21,10 @@ export async function GET(request, { params }) {
     }
 
     await connectDB();
-    const product = await Product.findById(params.id).lean();
+    const [product, movements] = await Promise.all([
+      Product.findById(params.id).lean(),
+      StockMovement.find({ product: params.id }).sort({ createdAt: -1 }).limit(15).lean(),
+    ]);
     if (!product) {
       return NextResponse.json({ success: false, message: 'Product not found' }, { status: 404 });
     }
@@ -29,7 +32,6 @@ export async function GET(request, { params }) {
       return NextResponse.json({ success: false, message: 'Forbidden: cross-shop access denied' }, { status: 403 });
     }
 
-    const movements = await StockMovement.find({ product: product._id }).sort({ createdAt: -1 }).limit(15).lean();
     return NextResponse.json({
       success: true,
       product: { ...product, stockStatus: product.stockStatus || computeStockStatus(product) },
@@ -90,34 +92,35 @@ export async function PUT(request, { params }) {
     const cleanSell = Number.isFinite(rawSellingPrice) && rawSellingPrice >= 0 ? roundAmount(rawSellingPrice, 2) : 0;
     const cleanMinAlert = Number.isFinite(rawMinAlert) && rawMinAlert >= 0 ? rawMinAlert : 5;
 
+    const sideWrites = [];
     if (nextStock !== prevStock) {
       const diff = parseFloat((nextStock - prevStock).toFixed(3));
-      await StockMovement.create({
-        product: product._id,
-        productName: cleanName,
-        shopId: product.shopId || auth.user?.shopId || null,
-        type: 'adjustment',
-        quantityChange: diff,
-        baseUnit: cleanUnit,
-        previousStock: prevStock,
-        newStock: nextStock,
-        notes: 'Manual Stock Correction',
-      });
+      sideWrites.push(
+        StockMovement.create({
+          product: product._id,
+          productName: cleanName,
+          shopId: product.shopId || auth.user?.shopId || null,
+          type: 'adjustment',
+          quantityChange: diff,
+          baseUnit: cleanUnit,
+          previousStock: prevStock,
+          newStock: nextStock,
+          notes: 'Manual Stock Correction',
+        })
+      );
     }
 
     if (body.category && typeof body.category === 'string' && body.category.trim()) {
       const catTrim = body.category.trim();
-      try {
-        const catFilter = { name: { $regex: new RegExp(`^${escapeRegex(catTrim)}$`, 'i') } };
-        if (auth.user?.shopId) catFilter.shopId = auth.user.shopId;
-        await Category.findOneAndUpdate(
+      const catFilter = { name: { $regex: new RegExp(`^${escapeRegex(catTrim)}$`, 'i') } };
+      if (auth.user?.shopId) catFilter.shopId = auth.user.shopId;
+      sideWrites.push(
+        Category.findOneAndUpdate(
           catFilter,
           { $setOnInsert: { name: catTrim, ...(auth.user?.shopId ? { shopId: auth.user.shopId } : {}) } },
           { upsert: true }
-        );
-      } catch {
-        // non-blocking category auto-registration
-      }
+        ).catch(() => null)
+      );
       product.category = catTrim;
     }
 
@@ -164,7 +167,7 @@ export async function PUT(request, { params }) {
     }
 
     product.stockStatus = computeStockStatus(product);
-    await product.save();
+    await Promise.all([product.save(), ...sideWrites]);
 
     return NextResponse.json({ success: true, message: 'Product updated successfully', product });
   } catch (error) {

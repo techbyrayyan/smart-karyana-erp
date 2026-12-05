@@ -121,6 +121,7 @@ export default function ProductDetailPage() {
   };
 
   useEffect(() => {
+    router.prefetch('/dashboard/products');
     loadCategories();
     if (params.id) {
       fetchProduct();
@@ -169,9 +170,29 @@ export default function ProductDetailPage() {
       };
 
       const res = await productApi.update(params.id, payload);
-      if (res.success) {
+      if (res.success && res.product) {
+        const updated = res.product;
+        setProduct(updated);
+        setName(updated.name);
+        setNameUrdu(updated.nameUrdu || '');
+        setCategory(updated.category || 'General Kiryana');
+        setPurchasePrice(updated.purchasePrice);
+        setSellingPrice(updated.sellingPrice);
+        setCurrentStock(updated.currentStock);
+        setUnit(updated.unit || 'KG');
+        setMinStockAlert(updated.minStockAlert || 5);
+        setVariations(updated.variations || []);
         setIsEditing(false);
-        fetchProduct();
+        if (safeCurrentStock !== Number(product?.currentStock || 0)) {
+          // Non-blocking movement history refresh only when stock actually changed
+          productApi.getById(params.id).then((detail) => {
+            if (detail?.success && Array.isArray(detail.movements)) {
+              setMovements(detail.movements);
+            }
+          }).catch(() => {});
+        }
+      } else if (res.success) {
+        setIsEditing(false);
       }
     } catch (err) {
       setError(err.message || 'Failed to update product');

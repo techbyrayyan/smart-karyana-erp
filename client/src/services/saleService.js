@@ -52,23 +52,37 @@ export async function createSaleTransaction({ payload = {}, authUser = null, con
 
   const { result, transactionUsed } = await runInTransaction(
     async (session) => {
+      // Batch-fetch referenced products in ONE query on the session instead of N serial queries
+      const objectIds = items
+        .map((it) => it.product?._id || it.product)
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(String(id)))
+        .map((id) => String(id));
+      const uniqueObjIds = [...new Set(objectIds)];
+      const productById = new Map();
+      if (uniqueObjIds.length > 0) {
+        const q = Product.find({ _id: { $in: uniqueObjIds } }).select('-priceHistory');
+        if (session) q.session(session);
+        const foundDocs = await q.lean();
+        for (const doc of foundDocs) {
+          productById.set(String(doc._id), doc);
+        }
+      }
+
       const processedItems = [];
       let subtotal = 0;
 
       for (const item of items) {
         const prodId = item.product?._id || item.product;
-        let product = null;
-        if (prodId && mongoose.Types.ObjectId.isValid(String(prodId))) {
-          const q = Product.findById(prodId);
-          if (session) q.session(session);
-          product = await q;
-        }
+        let product =
+          prodId && mongoose.Types.ObjectId.isValid(String(prodId))
+            ? productById.get(String(prodId)) || null
+            : null;
         if (!product && item.productId) {
           const filter = { productId: item.productId };
           if (shopId) filter.shopId = shopId;
-          const q = Product.findOne(filter);
+          const q = Product.findOne(filter).select('-priceHistory');
           if (session) q.session(session);
-          product = await q;
+          product = await q.lean();
         }
         if (!product && item.productName) {
           const filter = {
@@ -77,9 +91,9 @@ export async function createSaleTransaction({ payload = {}, authUser = null, con
             isMerged: { $ne: true },
           };
           if (shopId) filter.shopId = shopId;
-          const q = Product.findOne(filter);
+          const q = Product.findOne(filter).select('-priceHistory');
           if (session) q.session(session);
-          product = await q;
+          product = await q.lean();
         }
 
         const qty = Number(item.quantity) || 1;

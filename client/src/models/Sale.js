@@ -142,6 +142,8 @@ const saleSchema = new mongoose.Schema(
 saleSchema.index({ date: -1 });
 saleSchema.index({ customer: 1 });
 saleSchema.index({ status: 1 });
+saleSchema.index({ shopId: 1, status: 1, createdAt: -1 });
+saleSchema.index({ shopId: 1, receiptNumber: -1 });
 
 const Sale = mongoose.models.Sale || mongoose.model('Sale', saleSchema);
 export default Sale;
