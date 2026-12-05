@@ -14,6 +14,10 @@ const saleItemSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    productNameUrdu: {
+      type: String,
+      default: '',
+    },
     variationName: {
       type: String,
       default: '',

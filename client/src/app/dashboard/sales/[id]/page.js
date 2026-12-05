@@ -7,6 +7,7 @@ import { useLanguage } from '../../../../context/LanguageContext';
 import { useAuth } from '../../../../context/AuthContext';
 import { saleApi } from '../../../../lib/api';
 import ThermalReceipt from '../../../../components/receipt/ThermalReceipt';
+import { getLocalizedProductName, getLocalizedVariationName } from '../../../../lib/urduLocalization';
 import {
   Edit2,
   Trash2,
@@ -22,7 +23,7 @@ export default function SaleDetailPage() {
   const router = useRouter();
   const params = useParams();
   const searchParams = useSearchParams();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const { profile } = useAuth();
 
   const isEditMode = searchParams.get('edit') === 'true';
@@ -206,8 +207,13 @@ export default function SaleDetailPage() {
               {items.map((it, idx) => (
                 <div key={idx} className="flex items-center justify-between p-2.5 bg-kiryana-softBg rounded-xl border border-gray-200">
                   <div className="flex-1 pr-2">
-                    <span className="text-xs font-bold text-gray-900 block">{it.productName}</span>
-                    <span className="text-[10px] text-gray-500">{it.variationName} @ Rs. {it.unitPrice}</span>
+                    <span className="text-xs font-bold text-gray-900 block">
+                      {getLocalizedProductName(it, language)}
+                    </span>
+                    <span className="text-[10px] text-gray-500">
+                      {getLocalizedVariationName(it.variationName, language)} @{' '}
+                      {language === 'ur' ? `روپے ${it.unitPrice}` : `Rs. ${it.unitPrice}`}
+                    </span>
                   </div>
 
                   <div className="flex items-center gap-1.5">

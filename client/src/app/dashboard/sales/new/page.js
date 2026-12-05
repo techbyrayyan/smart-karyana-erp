@@ -12,6 +12,14 @@ import { calculateLinePrice, WEIGHT_PRESETS, getProductUnitType } from '../../..
 import { getUnitDimension, normalizeUnitName, resolveUnitConversion } from '../../../../lib/unitConverter';
 import { preprocessInvoiceImage } from '../../../../lib/imagePreprocess';
 import {
+  getLocalizedProductName,
+  getLocalizedCategoryName,
+  getLocalizedUnitName,
+  getLocalizedVariationName,
+  hasUrduScript,
+  toUrduText,
+} from '../../../../lib/urduLocalization';
+import {
   Search,
   Plus,
   Minus,
@@ -132,6 +140,7 @@ export default function NewSalePage() {
           product: weightCalcProduct._id,
           productId: weightCalcProduct.productId || null,
           productName: weightCalcProduct.name,
+          productNameUrdu: getLocalizedProductName(weightCalcProduct, 'ur'),
           variationName: displayName,
           quantity: baseQty,
           grams: isVol ? undefined : smallAmount,
@@ -287,6 +296,8 @@ export default function NewSalePage() {
           product: item.matchedProductId || null,
           productId: item.matchedDisplayId || null,
           productName: item.matchedProductName || item.productName || 'Unknown Item',
+          productNameUrdu:
+            getLocalizedProductName(item, 'ur') || toUrduText(item.matchedProductName || item.productName || ''),
           variationName: displayName,
           quantity: baseQty,
           grams: dim === 'mass' ? calc.grams : undefined,
@@ -603,6 +614,7 @@ export default function NewSalePage() {
         {
           product: product._id,
           productName: product.name,
+          productNameUrdu: getLocalizedProductName(product, 'ur'),
           variationName: variation.name,
           quantity: 1,
           unit: variation.unit || product.unit,
@@ -766,7 +778,8 @@ export default function NewSalePage() {
                 <span>Stock Finished / Out of Stock (ختم ہو گیا):</span>
               </p>
               <p className="text-[11px]">
-                {finishedAlertItems.map((p) => p.name).join(', ')} — removed from active POS until restocked.
+                {finishedAlertItems.map((p) => getLocalizedProductName(p, language)).join(', ')} —{' '}
+                {language === 'ur' ? 'دوبارہ سٹاک آنے تک POS سے ہٹا دیا گیا۔' : 'removed from active POS until restocked.'}
               </p>
             </div>
           )}
@@ -1035,8 +1048,8 @@ export default function NewSalePage() {
                                     />
                                   ) : (
                                     <span className="text-xs font-bold text-gray-900 truncate">
-                                      {item.productName}
-                                      {(item.productNameUrdu || item.matchedProductUrdu) ? (
+                                      {getLocalizedProductName(item, language)}
+                                      {language !== 'ur' && (item.productNameUrdu || item.matchedProductUrdu) ? (
                                         <span className="font-urdu text-[11px] text-gray-600 ml-1.5">
                                           ({item.matchedProductUrdu || item.productNameUrdu})
                                         </span>
@@ -1078,7 +1091,10 @@ export default function NewSalePage() {
 
                               {hasMatch && item.matchedProductName !== item.productName && (
                                 <span className="text-[10px] text-emerald-600 block truncate">
-                                  → {item.matchedProductName} {item.matchedProductStock !== null && item.matchedProductStock <= 0 ? '(Out of Stock • ختم)' : ''}
+                                  → {getLocalizedProductName(item, language)}{' '}
+                                  {item.matchedProductStock !== null && item.matchedProductStock <= 0
+                                    ? language === 'ur' ? '(ختم)' : '(Out of Stock • ختم)'
+                                    : ''}
                                 </span>
                               )}
 
@@ -1089,11 +1105,20 @@ export default function NewSalePage() {
                                   className="mt-1 w-full bg-white border border-gray-200 rounded-lg px-2 py-1 text-[10px] font-semibold text-gray-700"
                                 >
                                   <option value="">
-                                    {hasMatch ? `Linked: ${item.matchedProductName}` : '-- پراڈکٹ منتخب کریں / Select Store Item --'}
+                                    {hasMatch
+                                      ? `${language === 'ur' ? 'منتخب:' : 'Linked:'} ${getLocalizedProductName(item, language)}`
+                                      : '-- پراڈکٹ منتخب کریں / Select Store Item --'}
                                   </option>
                                   {allCatalogProducts.map((prod) => (
                                     <option key={prod._id} value={prod._id}>
-                                      {prod.name}{prod.nameUrdu ? ` (${prod.nameUrdu})` : ''} — Rs. {prod.sellingPrice || prod.pricePerUnit || 0}/{normalizeUnitName(prod.unit) || prod.unit} ({prod.currentStock > 0 ? `${prod.currentStock} left` : 'Out of Stock'})
+                                      {getLocalizedProductName(prod, language)}
+                                      {language !== 'ur' && prod.nameUrdu && hasUrduScript(prod.nameUrdu) ? ` (${prod.nameUrdu})` : ''} —{' '}
+                                      {language === 'ur' ? 'روپے ' : 'Rs. '}
+                                      {prod.sellingPrice || prod.pricePerUnit || 0}/{getLocalizedUnitName(prod.unit, language)} (
+                                      {prod.currentStock > 0
+                                        ? language === 'ur' ? `${prod.currentStock} باقی` : `${prod.currentStock} left`
+                                        : language === 'ur' ? 'ختم' : 'Out of Stock'}
+                                      )
                                     </option>
                                   ))}
                                 </select>
@@ -1119,7 +1144,7 @@ export default function NewSalePage() {
                                   >
                                     {PARCHI_UNIT_OPTIONS.map((u) => (
                                       <option key={u} value={u}>
-                                        {u}
+                                        {getLocalizedUnitName(u, language)}
                                       </option>
                                     ))}
                                   </select>
@@ -1257,7 +1282,7 @@ export default function NewSalePage() {
                     : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
                 }`}
               >
-                All Items
+                {language === 'ur' ? 'تمام اشیاء' : 'All Items'}
               </button>
 
               {categories.map((cat) => (
@@ -1271,7 +1296,9 @@ export default function NewSalePage() {
                       : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
                   }`}
                 >
-                  {cat.name} {cat.nameUrdu ? `(${cat.nameUrdu})` : ''}
+                  {language === 'ur'
+                    ? getLocalizedCategoryName(cat, 'ur')
+                    : `${cat.name}${cat.nameUrdu && hasUrduScript(cat.nameUrdu) ? ` (${cat.nameUrdu})` : ''}`}
                 </button>
               ))}
             </div>
@@ -1304,13 +1331,13 @@ export default function NewSalePage() {
           <div className="bg-white rounded-2xl border border-gray-100 shadow-card-soft p-3 space-y-2">
             <div className="flex items-center justify-between border-b border-gray-100 pb-1.5">
               <span className="text-[11px] font-bold text-gray-800">
-                2. Tap Item to Add (
-                {selectedCategory === 'All' ? 'All Products' : `${selectedCategory} کی آئٹمز`}
-                )
+                {language === 'ur'
+                  ? `2. چیز پر ٹیپ کریں (${selectedCategory === 'All' ? 'تمام اشیاء' : getLocalizedCategoryName(selectedCategory, 'ur')})`
+                  : `2. Tap Item to Add (${selectedCategory === 'All' ? 'All Products' : `${selectedCategory} کی آئٹمز`})`}
               </span>
               <div className="flex items-center gap-2">
                 <span className="text-[10px] text-gray-400 font-medium">
-                  {products.length} {products.length === 1 ? 'item' : 'items'}
+                  {products.length} {language === 'ur' ? 'اشیاء' : products.length === 1 ? 'item' : 'items'}
                 </span>
                 <button
                   type="button"
@@ -1321,7 +1348,9 @@ export default function NewSalePage() {
                       : 'bg-gray-50 border-gray-200 text-gray-500 hover:bg-gray-100'
                   }`}
                 >
-                  {showOutOfStock ? 'Hide Khatam' : 'Khatam Stock'}
+                  {showOutOfStock
+                    ? language === 'ur' ? 'ختم چھپائیں' : 'Hide Khatam'
+                    : language === 'ur' ? 'ختم سٹاک' : 'Khatam Stock'}
                 </button>
               </div>
             </div>
@@ -1360,14 +1389,15 @@ export default function NewSalePage() {
                   >
                     <div className="flex-1 min-w-0">
                       <span className="text-xs font-bold text-gray-900 block truncate leading-tight">
-                        {p.name}
+                        {getLocalizedProductName(p, language)}
                       </span>
                       <div className="flex items-center justify-between mt-0.5">
                         <span className="text-[11px] font-extrabold text-kiryana-darkGreen font-mono">
-                          Rs. {p.sellingPrice || p.pricePerUnit || p.salePrice || 0}
+                          {language === 'ur' ? 'روپے ' : 'Rs. '}
+                          {p.sellingPrice || p.pricePerUnit || p.salePrice || 0}
                         </span>
                         <span className="text-[9px] text-gray-500 font-medium">
-                          {p.currentStock} {normalizeUnitName(p.unit) || p.unit}
+                          {p.currentStock} {getLocalizedUnitName(p.unit, language)}
                         </span>
                       </div>
                     </div>
@@ -1394,9 +1424,11 @@ export default function NewSalePage() {
                       aria-disabled="true"
                       className="p-2 bg-red-50/70 border border-red-200 rounded-xl opacity-75 flex items-center justify-between gap-1.5"
                     >
-                      <span className="text-[11px] font-bold text-gray-700 truncate">{p.name}</span>
+                      <span className="text-[11px] font-bold text-gray-700 truncate">
+                        {getLocalizedProductName(p, language)}
+                      </span>
                       <span className="text-[9px] font-extrabold text-red-700 bg-red-100 px-1.5 py-0.5 rounded-full flex-shrink-0">
-                        Khatam (0)
+                        {language === 'ur' ? 'ختم (0)' : 'Khatam (0)'}
                       </span>
                     </div>
                   ))}
@@ -1437,9 +1469,14 @@ export default function NewSalePage() {
                     className="flex items-center justify-between p-2.5 bg-kiryana-softBg rounded-xl border border-gray-200 gap-2"
                   >
                     <div className="flex-1 min-w-0 pr-1">
-                      <div className="text-xs font-bold text-gray-900 truncate">{item.productName}</div>
+                      <div className="text-xs font-bold text-gray-900 truncate">
+                        {getLocalizedProductName(item, language)}
+                      </div>
                       <div className="text-[10px] text-gray-500 flex items-center gap-1.5 flex-wrap">
-                        <span>{item.variationName} @ Rs. {item.unitPrice}</span>
+                        <span>
+                          {getLocalizedVariationName(item.variationName, language)} @{' '}
+                          {language === 'ur' ? `روپے ${item.unitPrice}` : `Rs. ${item.unitPrice}`}
+                        </span>
                         {(item.unit === 'KG' || item.grams || item.unitType === 'weight') && (
                           <button
                             type="button"
@@ -1619,7 +1656,9 @@ export default function NewSalePage() {
           <div className="bg-white w-full max-w-sm rounded-3xl p-4 shadow-2xl space-y-3">
             <div className="flex items-center justify-between border-b border-gray-100 pb-2">
               <div>
-                <h4 className="text-sm font-bold text-gray-900">{selectedProduct.name}</h4>
+                <h4 className="text-sm font-bold text-gray-900">
+                  {getLocalizedProductName(selectedProduct, language)}
+                </h4>
                 <p className="text-[10px] text-gray-500">{t('selectVariation')}</p>
               </div>
               <button

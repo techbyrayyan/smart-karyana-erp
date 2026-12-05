@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import Sale from '../models/Sale.js';
 import Customer from '../models/Customer.js';
 import Product from '../models/Product.js';
+import { hasUrduScript, toUrduText } from '../lib/urduLocalization.js';
 import { runInTransaction } from '../lib/dbTransaction.js';
 import { deductSaleStock, revertSaleStock, escapeRegex, PurchaseValidationError } from './stockService.js';
 
@@ -110,11 +111,20 @@ export async function createSaleTransaction({ payload = {}, authUser = null, con
             : parseFloat((qty * price).toFixed(2));
         const costPrice = product ? parseFloat(((product.purchasePrice || 0) * mult).toFixed(2)) : 0;
 
+        const resolvedEngName = item.productName || product?.name || 'Item';
+        const explicitUrdu = item.productNameUrdu || product?.nameUrdu || '';
+        const resolvedUrdu = hasUrduScript(explicitUrdu)
+          ? explicitUrdu
+          : hasUrduScript(toUrduText(resolvedEngName))
+            ? toUrduText(resolvedEngName)
+            : explicitUrdu;
+
         subtotal += lineTotal;
         processedItems.push({
           product: product ? product._id : undefined,
           productId: product ? product.productId : item.productId || undefined,
-          productName: item.productName || product?.name || 'Item',
+          productName: resolvedEngName,
+          productNameUrdu: resolvedUrdu,
           variationName: item.variationName || `${qty} ${item.unit || product?.unit || 'KG'}`,
           quantity: qty,
           unit: item.unit || product?.unit || 'KG',

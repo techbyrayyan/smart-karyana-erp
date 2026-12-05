@@ -7,6 +7,12 @@ import { useLanguage } from '../../../context/LanguageContext';
 import { productApi, categoryApi } from '../../../lib/api';
 import { normalizeUnitName } from '../../../lib/unitConverter';
 import {
+  getLocalizedProductName,
+  getLocalizedCategoryName,
+  getLocalizedUnitName,
+  hasUrduScript,
+} from '../../../lib/urduLocalization';
+import {
   Plus,
   Camera,
   Search,
@@ -300,7 +306,9 @@ export default function ProductsPage() {
                 : 'bg-white border border-gray-200 text-gray-700 hover:bg-gray-100'
             }`}
           >
-            {cat.name} {cat.nameUrdu ? `(${cat.nameUrdu})` : ''}
+            {language === 'ur'
+              ? getLocalizedCategoryName(cat, 'ur')
+              : `${cat.name}${cat.nameUrdu && hasUrduScript(cat.nameUrdu) ? ` (${cat.nameUrdu})` : ''}`}
           </button>
         ))}
 
@@ -354,7 +362,16 @@ export default function ProductsPage() {
           {products.map((prod) => {
             const isOut = prod.stockStatus === 'out_of_stock' || prod.currentStock <= 0;
             const isLow = !isOut && prod.currentStock <= prod.minStockAlert;
-            const displayUnit = normalizeUnitName(prod.unit) || prod.unit;
+            const displayUnit = getLocalizedUnitName(prod.unit, language);
+            const primaryName = getLocalizedProductName(prod, language);
+            const secondarySub =
+              language === 'ur'
+                ? prod.name && prod.name !== primaryName
+                  ? prod.name
+                  : ''
+                : prod.nameUrdu && hasUrduScript(prod.nameUrdu)
+                  ? prod.nameUrdu
+                  : '';
 
             return (
               <div
@@ -365,34 +382,35 @@ export default function ProductsPage() {
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span className="text-xs font-bold text-gray-900 truncate block">
-                      {prod.name}
+                      {primaryName}
                     </span>
-                    {prod.nameUrdu && (
+                    {secondarySub && (
                       <span className="text-[10px] text-gray-500 font-urdu truncate hidden sm:inline">
-                        ({prod.nameUrdu})
+                        ({secondarySub})
                       </span>
                     )}
                   </div>
 
                   <div className="flex items-center gap-2 mt-0.5">
                     <span className="text-[10px] bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded font-medium">
-                      {prod.category}
+                      {getLocalizedCategoryName(prod.category, language)}
                     </span>
                     <span className="text-[10px] text-gray-400">
-                      Cost: Rs. {prod.purchasePrice}
+                      {language === 'ur' ? `خرید: روپے ${prod.purchasePrice}` : `Cost: Rs. ${prod.purchasePrice}`}
                     </span>
                   </div>
 
                   <div className="flex items-center gap-2 mt-1">
                     <span className="text-xs font-extrabold text-kiryana-darkGreen font-mono">
-                      Rs. {prod.sellingPrice || prod.pricePerUnit || prod.salePrice || 0}
+                      {language === 'ur' ? 'روپے ' : 'Rs. '}
+                      {prod.sellingPrice || prod.pricePerUnit || prod.salePrice || 0}
                       <span className="text-[10px] text-gray-500 font-normal"> / {displayUnit}</span>
                     </span>
 
                     {prod.variations && prod.variations.length > 1 && (
                       <span className="text-[9px] bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded font-semibold flex items-center gap-0.5">
                         <Layers className="w-2.5 h-2.5" />
-                        {prod.variations.length} packs
+                        {prod.variations.length} {language === 'ur' ? 'سائز' : 'packs'}
                       </span>
                     )}
                   </div>
@@ -410,7 +428,9 @@ export default function ProductsPage() {
                     }`}
                   >
                     {isOut
-                      ? `Out of Stock • ختم (${prod.currentStock} ${displayUnit})`
+                      ? language === 'ur'
+                        ? `ختم (${prod.currentStock} ${displayUnit})`
+                        : `Out of Stock • ختم (${prod.currentStock} ${displayUnit})`
                       : `${prod.currentStock} ${displayUnit}`}
                   </div>
 

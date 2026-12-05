@@ -23,7 +23,13 @@ export function getCandidateModels() {
     .map((m) => m.trim())
     .filter(Boolean);
 
-  const defaultFallbacks = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
+  const defaultFallbacks = [
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-flash-latest',
+    'gemini-2.5-flash',
+  ];
   const list = [
     ...(configuredModel ? [configuredModel] : []),
     ...envFallbacks,
@@ -267,10 +273,10 @@ async function callGeminiVision(promptText, imageFiles, { thinkingBudget = 256, 
       const separator = baseEndpoint.includes('?') ? '&' : '?';
       const apiUrl = `${baseEndpoint}${separator}key=${apiKey}`;
 
-      const isGemini25 = /^gemini-2\.5/i.test(model);
+      const supportsHighRes = /^gemini-(2\.5|3\.)/i.test(model);
       const isFlash25 = /^gemini-2\.5-flash/i.test(model);
       const advancedConfig = { ...baseGenerationConfig };
-      if (isGemini25) {
+      if (supportsHighRes) {
         if (mediaResolution) advancedConfig.mediaResolution = mediaResolution;
         if (isFlash25 && Number.isFinite(thinkingBudget)) {
           advancedConfig.thinkingConfig = { thinkingBudget };
@@ -279,7 +285,7 @@ async function callGeminiVision(promptText, imageFiles, { thinkingBudget = 256, 
 
       const primaryPayload = {
         contents: [{ parts }],
-        generationConfig: isGemini25 ? advancedConfig : baseGenerationConfig,
+        generationConfig: supportsHighRes ? advancedConfig : baseGenerationConfig,
       };
 
       let response = await fetch(apiUrl, {
@@ -290,7 +296,7 @@ async function callGeminiVision(promptText, imageFiles, { thinkingBudget = 256, 
       });
 
       // Fallback cleanly if endpoint/model rejects mediaResolution or thinkingConfig
-      if (!response.ok && response.status === 400 && isGemini25) {
+      if (!response.ok && response.status === 400 && supportsHighRes) {
         await response.text();
         response = await fetch(apiUrl, {
           method: 'POST',
@@ -315,7 +321,9 @@ async function callGeminiVision(promptText, imageFiles, { thinkingBudget = 256, 
         if (errStatus === 404) {
           MODEL_AVAILABILITY_CACHE.set(model, { available: false, checkedAt: Date.now() });
         }
-        lastError = new Error(`AI OCR provider returned status ${errStatus} for model "${model}".`);
+        if (!lastError || errStatus !== 404) {
+          lastError = new Error(`AI OCR provider returned status ${errStatus} for model "${model}".`);
+        }
       }
     } catch (err) {
       if (err.name === 'AbortError' || err.message?.includes('aborted')) {

@@ -48,6 +48,13 @@ import ExtractionFeedback from '../src/models/ExtractionFeedback.js';
 import { matchProductToCatalog } from '../src/lib/productMatcher.js';
 import { calculateLinePrice, convertToMilliliters } from '../src/lib/pricingCalculator.js';
 import { normalizeUnitName, resolveUnitConversion } from '../src/lib/unitConverter.js';
+import {
+  toUrduText,
+  getLocalizedProductName,
+  getLocalizedCategoryName,
+  getLocalizedUnitName,
+  getLocalizedVariationName,
+} from '../src/lib/urduLocalization.js';
 import { validateFileMagicBytes } from '../src/lib/imagePreprocess.js';
 import {
   confirmPurchaseTransaction,
@@ -1286,4 +1293,76 @@ test('Phase 16: Half Pao, Three Pao, Dozen single-piece rate derivation, rupee-a
   assert.equal(enriched[3].perPieceRate, 30);
   assert.equal(enriched[3].totalPieces, 6);
   assert.equal(enriched[3].lineTotal, 180);
+});
+
+test('Phase 17: Urdu localization for products, categories, units & Urdu Sale Receipt persistence', async () => {
+  const shopId = new mongoose.Types.ObjectId();
+  const userId = new mongoose.Types.ObjectId();
+  harness.db.shopprofiles.push({ _id: shopId, storeName: 'Qamar Kiryana', ownerName: 'Qamar' });
+  harness.db.users.push({ _id: userId, username: 'owner_ur_rec', role: 'owner', isActive: true, tokenVersion: 0, shopId });
+  const token = signJwtToken({ userId, tokenVersion: 0 });
+  const authHeaders = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+  // 1. Even if a legacy product had Roman ASCII typed in nameUrdu ("daal masoor"), Urdu mode returns genuine Urdu script
+  assert.equal(getLocalizedProductName({ name: 'daal masoor', nameUrdu: 'daal masoor' }, 'ur'), 'دال مسور');
+  assert.equal(getLocalizedProductName({ name: 'Sada Chawal', nameUrdu: 'سادہ چاول' }, 'ur'), 'سادہ چاول');
+  assert.equal(getLocalizedProductName({ name: 'daal masoor', nameUrdu: 'دال مسور' }, 'en'), 'daal masoor');
+
+  // 2. Categories, Units, and Variations localize into Urdu cleanly
+  assert.equal(getLocalizedCategoryName('daal', 'ur'), 'دال');
+  assert.equal(getLocalizedCategoryName('General Kiryana', 'ur'), 'جنرل کریانہ');
+  assert.equal(getLocalizedUnitName('KG', 'ur'), 'کلو');
+  assert.equal(getLocalizedUnitName('Half Pao', 'ur'), 'آدھا پاؤ');
+  assert.equal(getLocalizedUnitName('Dozen', 'ur'), 'درجن');
+  assert.equal(getLocalizedUnitName('500 Gram', 'ur'), 'آدھا کلو');
+  assert.equal(getLocalizedUnitName('200 Gram', 'ur'), '200 گرام');
+  assert.equal(getLocalizedVariationName('Rs. 150 worth', 'ur'), '150 روپے کا سامان');
+
+  // Verify default Gemini fallbacks prioritize live Gemini 3.5+ models instead of retired 2.0-flash
+  const prevEnvModel = process.env.AI_OCR_MODEL;
+  delete process.env.AI_OCR_MODEL;
+  assert.equal(getCandidateModels()[0], 'gemini-3.5-flash');
+  if (prevEnvModel !== undefined) process.env.AI_OCR_MODEL = prevEnvModel;
+
+  // 3. Creating a product without Urdu fills Urdu automatically when known
+  const postRes = await postProductsRoute(
+    new Request('http://localhost/api/products', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'Cheeni',
+        category: 'General Kiryana',
+        purchasePrice: 130,
+        sellingPrice: 150,
+        currentStock: 25,
+        unit: 'KG',
+      }),
+    })
+  );
+  assert.equal(postRes.status, 201);
+  const createdBody = await postRes.json();
+  assert.equal(createdBody.product.nameUrdu, 'چینی');
+
+  // 4. Completing a sale saves productNameUrdu onto sale.items[] so Urdu receipts work natively
+  const saleRes = await createSaleTransaction({
+    payload: {
+      isWalkIn: true,
+      items: [
+        {
+          product: createdBody.product._id,
+          productName: 'Cheeni',
+          variationName: '2 KG',
+          quantity: 2,
+          unit: 'KG',
+          multiplier: 1,
+          unitPrice: 150,
+          lineTotal: 300,
+        },
+      ],
+      paymentMethod: 'cash',
+    },
+    authUser: { _id: userId, username: 'owner_ur_rec', role: 'owner', shopId },
+    connection: harness.connection,
+  });
+  assert.equal(saleRes.sale.items[0].productNameUrdu, 'چینی');
 });

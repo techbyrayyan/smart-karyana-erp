@@ -8,6 +8,12 @@ import LiveCameraCapture from '../../../components/camera/LiveCameraCapture';
 import { WEIGHT_PRESETS, getWeightPriceBreakdown, calculateLinePrice } from '../../../lib/pricingCalculator';
 import { preprocessInvoiceImage } from '../../../lib/imagePreprocess';
 import {
+  getLocalizedProductName,
+  getLocalizedCategoryName,
+  getLocalizedUnitName,
+  hasUrduScript,
+} from '../../../lib/urduLocalization';
+import {
   Camera,
   Upload,
   FileText,
@@ -637,21 +643,28 @@ export default function RateListManagementPage() {
                           </span>
 
                           <span className="text-[10px] text-gray-400 truncate">
-                            {prod.category || 'General'}
+                            {getLocalizedCategoryName(prod.category || 'General Kiryana', language)}
                           </span>
                         </div>
 
                         <h4 className="text-xs font-bold text-gray-900 truncate">
-                          {prod.name}
+                          {getLocalizedProductName(prod, language)}
                           {prod.variant ? ` (${prod.variant})` : ''}
                         </h4>
 
-                        {prod.nameUrdu && (
-                          <p className="text-xs text-gray-600 font-urdu mt-0.5 truncate">{prod.nameUrdu}</p>
+                        {language === 'ur' ? (
+                          <p className="text-[10px] text-gray-500 mt-0.5 truncate">{prod.name}</p>
+                        ) : (
+                          prod.nameUrdu && hasUrduScript(prod.nameUrdu) && (
+                            <p className="text-xs text-gray-600 font-urdu mt-0.5 truncate">{prod.nameUrdu}</p>
+                          )
                         )}
 
                         <div className="flex items-center gap-2 mt-1 text-[10px] text-gray-400">
-                          <span>Unit: {prod.unit || (isWeight ? 'KG' : 'Piece')}</span>
+                          <span>
+                            {language === 'ur' ? 'یونٹ:' : 'Unit:'}{' '}
+                            {getLocalizedUnitName(prod.unit || (isWeight ? 'KG' : 'Piece'), language)}
+                          </span>
                           {prod.lastRateListUpdate && (
                             <span>• Updated: {new Date(prod.lastRateListUpdate).toLocaleDateString()}</span>
                           )}

@@ -9,6 +9,7 @@ import Category from '../../../../models/Category';
 import { escapeRegex } from '../../../../services/stockService';
 import { inferUnitType, normalizeUnitName, roundAmount } from '../../../../lib/unitConverter';
 import { extractBrand, extractPackSize } from '../../../../lib/productMatcher';
+import { hasUrduScript, toUrduText } from '../../../../lib/urduLocalization';
 
 export async function GET(request, { params }) {
   try {
@@ -125,7 +126,16 @@ export async function PUT(request, { params }) {
     }
 
     product.name = cleanName;
-    if (body.nameUrdu !== undefined) product.nameUrdu = String(body.nameUrdu || '').trim();
+    if (body.nameUrdu !== undefined) {
+      const candidateUrdu = String(body.nameUrdu || '').trim();
+      product.nameUrdu = hasUrduScript(candidateUrdu)
+        ? candidateUrdu
+        : hasUrduScript(toUrduText(cleanName))
+          ? toUrduText(cleanName)
+          : candidateUrdu;
+    } else if (!hasUrduScript(product.nameUrdu) && hasUrduScript(toUrduText(cleanName))) {
+      product.nameUrdu = toUrduText(cleanName);
+    }
     if (body.variant !== undefined) product.variant = String(body.variant || '').trim();
     if (body.brand !== undefined) product.brand = String(body.brand || '').trim();
     else if (!product.brand) product.brand = extractBrand(`${cleanName} ${product.variant || ''}`);

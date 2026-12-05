@@ -6,6 +6,14 @@ import MobileAppShell from '../../../../components/layout/MobileAppShell';
 import { useLanguage } from '../../../../context/LanguageContext';
 import { productApi, categoryApi } from '../../../../lib/api';
 import {
+  getLocalizedProductName,
+  getLocalizedCategoryName,
+  getLocalizedUnitName,
+  getLocalizedVariationName,
+  hasUrduScript,
+  toUrduText,
+} from '../../../../lib/urduLocalization';
+import {
   Edit2,
   Trash2,
   Package,
@@ -26,7 +34,7 @@ export default function ProductDetailPage() {
   const router = useRouter();
   const params = useParams();
   const searchParams = useSearchParams();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
 
   const isEditDefault = searchParams.get('edit') === 'true';
 
@@ -253,7 +261,7 @@ export default function ProductDetailPage() {
   }
 
   return (
-    <MobileAppShell title={product.name} showBack={true}>
+    <MobileAppShell title={getLocalizedProductName(product, language)} showBack={true}>
       {error && (
         <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl mb-3">
           {error}
@@ -538,12 +546,20 @@ export default function ProductDetailPage() {
           <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-card-soft">
             <div className="flex items-start justify-between">
               <div>
-                <h3 className="text-base font-black text-gray-900">{product.name}</h3>
-                {product.nameUrdu && (
-                  <p className="text-sm font-bold text-emerald-800 font-urdu mt-0.5">{product.nameUrdu}</p>
+                <h3 className="text-base font-black text-gray-900">
+                  {getLocalizedProductName(product, language)}
+                </h3>
+                {language === 'ur' ? (
+                  <p className="text-xs text-gray-500 mt-0.5">{product.name}</p>
+                ) : (
+                  (hasUrduScript(product.nameUrdu) || hasUrduScript(toUrduText(product.name))) && (
+                    <p className="text-sm font-bold text-emerald-800 font-urdu mt-0.5">
+                      {hasUrduScript(product.nameUrdu) ? product.nameUrdu : toUrduText(product.name)}
+                    </p>
+                  )
                 )}
                 <span className="inline-block bg-gray-100 text-gray-700 text-[10px] font-semibold px-2 py-0.5 rounded-full mt-1.5">
-                  {product.category}
+                  {getLocalizedCategoryName(product.category, language)}
                 </span>
               </div>
 
@@ -555,24 +571,28 @@ export default function ProductDetailPage() {
                       : 'bg-emerald-100 text-emerald-800'
                   }`}
                 >
-                  {product.currentStock} {product.unit}
+                  {product.currentStock} {getLocalizedUnitName(product.unit, language)}
                 </div>
-                <p className="text-[10px] text-gray-400 mt-0.5">Min Alert: {product.minStockAlert} {product.unit}</p>
+                <p className="text-[10px] text-gray-400 mt-0.5">
+                  {language === 'ur' ? 'کم از کم الرٹ:' : 'Min Alert:'} {product.minStockAlert} {getLocalizedUnitName(product.unit, language)}
+                </p>
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-2 mt-4 pt-3 border-t border-gray-100">
               <div className="bg-kiryana-softBg p-2.5 rounded-xl">
-                <span className="text-[10px] text-gray-500 block">Base Selling Rate</span>
+                <span className="text-[10px] text-gray-500 block">{t('sellingPrice')}</span>
                 <span className="text-sm font-black text-kiryana-darkGreen">
-                  Rs. {product.sellingPrice} <span className="text-[10px] font-normal text-gray-500">/ {product.unit}</span>
+                  {language === 'ur' ? 'روپے ' : 'Rs. '}
+                  {product.sellingPrice} <span className="text-[10px] font-normal text-gray-500">/ {getLocalizedUnitName(product.unit, language)}</span>
                 </span>
               </div>
 
               <div className="bg-kiryana-softBg p-2.5 rounded-xl">
-                <span className="text-[10px] text-gray-500 block">Base Purchase Cost</span>
+                <span className="text-[10px] text-gray-500 block">{t('purchasePrice')}</span>
                 <span className="text-sm font-black text-gray-700">
-                  Rs. {product.purchasePrice} <span className="text-[10px] font-normal text-gray-500">/ {product.unit}</span>
+                  {language === 'ur' ? 'روپے ' : 'Rs. '}
+                  {product.purchasePrice} <span className="text-[10px] font-normal text-gray-500">/ {getLocalizedUnitName(product.unit, language)}</span>
                 </span>
               </div>
             </div>
@@ -589,14 +609,16 @@ export default function ProductDetailPage() {
               {(product.variations || []).map((v, idx) => (
                 <div key={idx} className="flex items-center justify-between py-2.5">
                   <div>
-                    <span className="text-xs font-bold text-gray-900">{v.name}</span>
+                    <span className="text-xs font-bold text-gray-900">
+                      {getLocalizedVariationName(v.name, language)}
+                    </span>
                     <span className="text-[10px] text-gray-400 block">
-                      Factor: {v.multiplier}x {product.unit}
+                      {language === 'ur' ? 'تناسب:' : 'Factor:'} {v.multiplier}x {getLocalizedUnitName(product.unit, language)}
                     </span>
                   </div>
                   <div className="text-right">
                     <span className="text-xs font-black text-kiryana-darkGreen">
-                      Rs. {v.price}
+                      {language === 'ur' ? 'روپے ' : 'Rs. '}{v.price}
                     </span>
                   </div>
                 </div>

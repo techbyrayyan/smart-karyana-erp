@@ -6,6 +6,7 @@ import { verifyAuth } from '../../../../lib/authHelper';
 import Sale from '../../../../models/Sale';
 import Customer from '../../../../models/Customer';
 import Product from '../../../../models/Product';
+import { hasUrduScript, toUrduText } from '../../../../lib/urduLocalization';
 import { deductSaleStock, revertSaleStock, PurchaseValidationError } from '../../../../services/stockService';
 import { runInTransaction, TransactionUnsupportedError } from '../../../../lib/dbTransaction';
 
@@ -82,11 +83,20 @@ export async function PUT(request, { params }) {
         const lineTotal = Number(item.lineTotal) || parseFloat((qty * price).toFixed(2));
         const costPrice = product ? parseFloat(((product.purchasePrice || 0) * mult).toFixed(2)) : item.costPrice || 0;
 
+        const resolvedEngName = item.productName || product?.name || 'Item';
+        const explicitUrdu = item.productNameUrdu || product?.nameUrdu || '';
+        const resolvedUrdu = hasUrduScript(explicitUrdu)
+          ? explicitUrdu
+          : hasUrduScript(toUrduText(resolvedEngName))
+            ? toUrduText(resolvedEngName)
+            : explicitUrdu;
+
         subtotal += lineTotal;
         processedItems.push({
           product: validProdId,
           productId: product?.productId || item.productId || null,
-          productName: item.productName || product?.name || 'Item',
+          productName: resolvedEngName,
+          productNameUrdu: resolvedUrdu,
           variationName: item.variationName || `${qty} ${item.unit || product?.unit || 'KG'}`,
           quantity: qty,
           unit: item.unit || product?.unit || 'KG',

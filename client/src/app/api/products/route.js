@@ -9,6 +9,7 @@ import Counter, { getNextSequenceValue } from '../../../models/Counter';
 import { escapeRegex } from '../../../services/stockService';
 import { inferUnitType, normalizeUnitName, resolveUnitConversion, roundAmount } from '../../../lib/unitConverter';
 import { matchProductToCatalog, extractBrand, extractPackSize } from '../../../lib/productMatcher';
+import { hasUrduScript, toUrduText } from '../../../lib/urduLocalization';
 
 export async function GET(request) {
   try {
@@ -255,6 +256,12 @@ export async function POST(request) {
       getNextSequenceValue('productId', { shopId }),
     ]);
     const cleanName = name.trim();
+    const rawNameUrdu = String(nameUrdu || '').trim();
+    const inferredUrdu = hasUrduScript(rawNameUrdu)
+      ? rawNameUrdu
+      : hasUrduScript(toUrduText(cleanName))
+        ? toUrduText(cleanName)
+        : rawNameUrdu;
     const inferredBrand = (brand || extractBrand(`${cleanName} ${variant || ''}`)).trim();
     const inferredPackSize = (packSize || extractPackSize(`${cleanName} ${variant || ''}`)).trim();
 
@@ -262,7 +269,7 @@ export async function POST(request) {
       productId: nextProductId,
       shopId,
       name: cleanName,
-      nameUrdu: (nameUrdu || '').trim(),
+      nameUrdu: inferredUrdu,
       brand: inferredBrand,
       variant: (variant || '').trim(),
       packSize: inferredPackSize,

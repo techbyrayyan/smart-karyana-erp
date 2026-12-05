@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import MobileAppShell from '../../../../components/layout/MobileAppShell';
 import { useLanguage } from '../../../../context/LanguageContext';
 import { productApi, categoryApi } from '../../../../lib/api';
+import { getLocalizedCategoryName, hasUrduScript } from '../../../../lib/urduLocalization';
 import { Plus, Trash2, Sparkles, Check, ArrowLeft, FolderPlus, X } from 'lucide-react';
 
 const UNITS = ['KG', 'Gram', 'Liter', 'ML', 'Piece', 'Packet', 'Dozen', 'Box', 'Bori'];
@@ -308,7 +309,9 @@ export default function AddProductPage() {
                 )}
                 {categories.map((c) => (
                   <option key={c._id || c.name} value={c.name}>
-                    {c.name} {c.nameUrdu ? `(${c.nameUrdu})` : ''}
+                    {language === 'ur'
+                      ? getLocalizedCategoryName(c, 'ur')
+                      : `${c.name}${c.nameUrdu && hasUrduScript(c.nameUrdu) ? ` (${c.nameUrdu})` : ''}`}
                   </option>
                 ))}
                 <option value="__NEW__">+ Add New Category / Other...</option>
@@ -325,7 +328,8 @@ export default function AddProductPage() {
             </div>
             {category && (
               <p className="text-[11px] text-emerald-700 mt-1 font-medium">
-                Active Category: <strong className="text-emerald-800">{category}</strong>
+                {language === 'ur' ? 'منتخب کیٹیگری:' : 'Active Category:'}{' '}
+                <strong className="text-emerald-800">{getLocalizedCategoryName(category, language)}</strong>
               </p>
             )}
           </div>
