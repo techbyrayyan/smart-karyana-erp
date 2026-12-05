@@ -29,12 +29,16 @@ const CONCEPT_SYNONYMS = {
   flour: 'atta',
   گندم: 'atta',
   آٹا: 'atta',
+  آتا: 'atta',
+  اتا: 'atta',
 
   // Rice
   chawal: 'rice',
   chawl: 'rice',
+  chaval: 'rice',
   rice: 'rice',
   چاول: 'rice',
+  چال: 'rice',
 
   // Lentils / Pulses
   daal: 'daal',
@@ -52,6 +56,7 @@ const CONCEPT_SYNONYMS = {
   ghi: 'ghee',
   banaspati: 'ghee',
   گھی: 'ghee',
+  کھی: 'ghee',
   بناسپتی: 'ghee',
 
   // Cooking Oil
@@ -59,6 +64,7 @@ const CONCEPT_SYNONYMS = {
   tel: 'oil',
   oil: 'oil',
   تیل: 'oil',
+  آئل: 'oil',
 
   // Salt
   namak: 'salt',
@@ -130,6 +136,22 @@ const CONCEPT_SYNONYMS = {
   machis: 'matchbox',
   matchbox: 'matchbox',
   ماچس: 'matchbox',
+
+  // Coriander / Cumin / Dairy
+  dhaniya: 'dhaniya',
+  dhania: 'dhaniya',
+  coriander: 'dhaniya',
+  دھنیا: 'dhaniya',
+  zeera: 'zeera',
+  jeera: 'zeera',
+  cumin: 'zeera',
+  زیرہ: 'zeera',
+  dahi: 'dahi',
+  yogurt: 'dahi',
+  دہی: 'dahi',
+  makhan: 'makhan',
+  butter: 'makhan',
+  مکھن: 'makhan',
 };
 
 const KNOWN_BRANDS = new Set([
@@ -186,30 +208,55 @@ const KNOWN_BRANDS = new Set([
   'clear',
 ]);
 
+const VARIANT_SYNONYMS = {
+  tota: 'tota',
+  ٹوٹا: 'tota',
+  chana: 'chana',
+  chane: 'chana',
+  chanay: 'chana',
+  channa: 'chana',
+  چنا: 'chana',
+  چنے: 'chana',
+  چنہ: 'chana',
+  masoor: 'masoor',
+  masur: 'masoor',
+  مسور: 'masoor',
+  moong: 'moong',
+  mung: 'moong',
+  مونگ: 'moong',
+  mash: 'mash',
+  ماش: 'mash',
+  basmati: 'basmati',
+  باسمتی: 'basmati',
+  sella: 'sella',
+  سیلا: 'sella',
+  kernal: 'kernal',
+  karnal: 'kernal',
+  کرنل: 'kernal',
+  kainat: 'kainat',
+  کائنات: 'kainat',
+  super: 'super',
+  سپر: 'super',
+  desi: 'desi',
+  دیسی: 'desi',
+  kabuli: 'kabuli',
+  کابلی: 'kabuli',
+  kala: 'kala',
+  کالا: 'kala',
+  lal: 'lal',
+  لال: 'lal',
+  safed: 'white',
+  سفید: 'white',
+  white: 'white',
+  brown: 'brown',
+  red: 'red',
+  black: 'black',
+  yellow: 'yellow',
+  green: 'green',
+};
+
 const VARIANT_TOKENS = new Set([
-  'tota',
-  'ٹوٹا',
-  'super',
-  'kernal',
-  'karnal',
-  'kainat',
-  'sella',
-  'basmati',
-  'chana',
-  'masoor',
-  'moong',
-  'mung',
-  'mash',
-  'kabuli',
-  'kala',
-  'lal',
-  'white',
-  'brown',
-  'red',
-  'black',
-  'yellow',
-  'green',
-  'desi',
+  ...Object.values(VARIANT_SYNONYMS),
   'cooking',
   'banaspati',
   'special',
@@ -239,7 +286,10 @@ const VARIANT_TOKENS = new Set([
   'velvet',
 ]);
 
-const STOP_WORDS = new Set(['the', 'and', 'of', 'for', 'with', 'in', 'ki', 'ka', 'ke', 'wala', 'wali', 'pack', 'pkt', 'pcs', 'piece']);
+// Plain/regular default qualifiers: e.g. customer asking for "Chawal" matches "Sada Chawal" when no variant conflict exists
+const GENERIC_DEFAULT_MODIFIERS = new Set(['sada', 'سادہ', 'saada', 'plain', 'normal', 'standard']);
+
+const STOP_WORDS = new Set(['the', 'and', 'of', 'for', 'with', 'in', 'ki', 'ka', 'ke', 'wala', 'wali', 'کی', 'کا', 'کے', 'والا', 'والی', 'pack', 'pkt', 'pcs', 'piece']);
 
 /**
  * Normalize Urdu Unicode characters safely without collapsing meaningful words.
@@ -337,11 +387,14 @@ export function buildIdentityProfile(record = {}) {
       continue;
     }
     const concept = CONCEPT_SYNONYMS[tok];
+    const variantCanon = VARIANT_SYNONYMS[tok];
     if (concept) {
       concepts.add(concept);
+    } else if (variantCanon) {
+      variants.add(variantCanon);
     } else if (VARIANT_TOKENS.has(tok)) {
       variants.add(tok);
-    } else if (tok !== brand) {
+    } else if (tok !== brand && !GENERIC_DEFAULT_MODIFIERS.has(tok)) {
       descriptors.add(tok);
     }
   }
@@ -350,7 +403,10 @@ export function buildIdentityProfile(record = {}) {
   if (normVariant) {
     for (const vtok of normVariant.split(' ')) {
       if (vtok && !STOP_WORDS.has(vtok)) {
-        if (CONCEPT_SYNONYMS[vtok]) concepts.add(CONCEPT_SYNONYMS[vtok]);
+        const vConcept = CONCEPT_SYNONYMS[vtok];
+        const vCanon = VARIANT_SYNONYMS[vtok];
+        if (vConcept) concepts.add(vConcept);
+        else if (vCanon) variants.add(vCanon);
         else variants.add(vtok);
       }
     }

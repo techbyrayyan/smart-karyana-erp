@@ -10,6 +10,7 @@ import { productApi, customerApi, saleApi, categoryApi, aiInvoiceApi } from '../
 import ThermalReceipt from '../../../../components/receipt/ThermalReceipt';
 import { calculateLinePrice, WEIGHT_PRESETS, getProductUnitType } from '../../../../lib/pricingCalculator';
 import { getUnitDimension, normalizeUnitName, resolveUnitConversion } from '../../../../lib/unitConverter';
+import { preprocessInvoiceImage } from '../../../../lib/imagePreprocess';
 import {
   Search,
   Plus,
@@ -42,6 +43,7 @@ export default function NewSalePage() {
   // Search & Products
   const [productSearch, setProductSearch] = useState('');
   const [products, setProducts] = useState([]);
+  const [allCatalogProducts, setAllCatalogProducts] = useState([]);
   const [outOfStockProducts, setOutOfStockProducts] = useState([]);
   const [showOutOfStock, setShowOutOfStock] = useState(false);
   const [finishedAlertItems, setFinishedAlertItems] = useState([]);
@@ -211,52 +213,15 @@ export default function NewSalePage() {
       });
   };
 
-  // High-Speed Canvas Image Compressor (reduces 10MB camera photo to ~150KB in 80ms)
-  const compressImageFast = async (file, maxWidth = 1200, quality = 0.75) => {
+  // High-resolution contrast-enhanced preprocessing for handwritten Urdu parchis on notebook paper
+  const compressImageFast = async (file) => {
     if (!file || !file.type || !file.type.startsWith('image/')) return file;
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const img = new window.Image();
-        img.onload = () => {
-          let width = img.width;
-          let height = img.height;
-          if (width > maxWidth || height > maxWidth) {
-            if (width > height) {
-              height = Math.round((height * maxWidth) / width);
-              width = maxWidth;
-            } else {
-              width = Math.round((width * maxWidth) / height);
-              height = maxWidth;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, width, height);
-          canvas.toBlob(
-            (blob) => {
-              if (blob) {
-                const compressed = new File([blob], file.name || 'parchi.jpg', {
-                  type: 'image/jpeg',
-                  lastModified: Date.now(),
-                });
-                resolve(compressed);
-              } else {
-                resolve(file);
-              }
-            },
-            'image/jpeg',
-            quality
-          );
-        };
-        img.onerror = () => resolve(file);
-        img.src = e.target.result;
-      };
-      reader.onerror = () => resolve(file);
-      reader.readAsDataURL(file);
+    const processed = await preprocessInvoiceImage(file, {
+      maxDimension: 2048,
+      quality: 0.9,
+      enhanceContrast: true,
     });
+    return processed?.file || file;
   };
 
   // Handle receipt image selection (camera or gallery) with instant compression
@@ -339,17 +304,98 @@ export default function NewSalePage() {
     });
   };
 
-  // Update scanned item price manually
+  // Update scanned item price manually (using unit conversion when unit differs from base)
   const updateScannedItemPrice = (idx, newPrice) => {
     setReceiptScannedItems((prev) => {
       const copy = [...prev];
+      const current = copy[idx];
       const price = Number(newPrice) || 0;
-      const quantity = Number(copy[idx].quantity) || 1;
+      const quantity = Number(current.quantity) || 1;
+      const calc = calculateLinePrice({
+        pricePerUnit: price,
+        quantity,
+        unit: normalizeUnitName(current.unit || 'KG') || current.unit || 'KG',
+        baseUnit: normalizeUnitName(current.matchedProductUnit || '') || null,
+      });
       copy[idx] = {
-        ...copy[idx],
+        ...current,
         unitPrice: price,
-        lineTotal: Math.round((quantity * price + Number.EPSILON) * 100) / 100,
+        lineTotal: calc.lineTotal,
       };
+      const updatedCart = buildCartFromScannedItems(copy);
+      setCart(updatedCart);
+      return copy;
+    });
+  };
+
+  // Update scanned item quantity cleanly
+  const updateScannedItemQty = (idx, newQty) => {
+    setReceiptScannedItems((prev) => {
+      const copy = [...prev];
+      const current = copy[idx];
+      const quantity = Math.max(0.01, Number(newQty) || 0);
+      const price = Number(current.unitPrice) || Number(current.rateListPrice) || 0;
+      const calc = calculateLinePrice({
+        pricePerUnit: price,
+        quantity,
+        unit: normalizeUnitName(current.unit || 'KG') || current.unit || 'KG',
+        baseUnit: normalizeUnitName(current.matchedProductUnit || '') || null,
+      });
+      copy[idx] = {
+        ...current,
+        quantity,
+        lineTotal: calc.lineTotal,
+      };
+      const updatedCart = buildCartFromScannedItems(copy);
+      setCart(updatedCart);
+      return copy;
+    });
+  };
+
+  // Link unmatched or ambiguous scanned parchi row to a store product
+  const linkScannedItemToProduct = (idx, prodId) => {
+    const prod = allCatalogProducts.find((p) => String(p._id) === String(prodId));
+    setReceiptScannedItems((prev) => {
+      const copy = [...prev];
+      const current = copy[idx];
+      if (!prod) {
+        copy[idx] = {
+          ...current,
+          matchedProductId: null,
+          matchedDisplayId: null,
+          matchedProductName: null,
+          matchedProductUrdu: '',
+          matchedProductUnit: null,
+          matchedProductVariations: [],
+          matchedProductStock: null,
+          isMatch: false,
+          matchStatus: 'new',
+        };
+      } else {
+        const sellPrice = Number(prod.sellingPrice || prod.pricePerUnit || prod.salePrice || prod.variations?.[0]?.price || 0);
+        const calc = calculateLinePrice({
+          pricePerUnit: sellPrice,
+          quantity: Number(current.quantity) || 1,
+          unit: normalizeUnitName(current.unit || prod.unit || 'KG') || current.unit || 'KG',
+          baseUnit: normalizeUnitName(prod.unit || '') || null,
+        });
+        copy[idx] = {
+          ...current,
+          matchedProductId: prod._id,
+          matchedDisplayId: prod.productId || null,
+          matchedProductName: prod.name,
+          matchedProductUrdu: prod.nameUrdu || '',
+          matchedProductUnit: prod.unit,
+          matchedProductVariations: prod.variations || [],
+          matchedProductStock: prod.currentStock,
+          unitPrice: sellPrice,
+          rateListPrice: sellPrice,
+          isRateListPriceApplied: true,
+          lineTotal: calc.lineTotal,
+          isMatch: true,
+          matchStatus: 'matched',
+        };
+      }
       const updatedCart = buildCartFromScannedItems(copy);
       setCart(updatedCart);
       return copy;
@@ -361,7 +407,7 @@ export default function NewSalePage() {
   const [completedSale, setCompletedSale] = useState(null);
   const [error, setError] = useState('');
 
-  // Fetch categories
+  // Fetch categories & full catalog list for quick scanned parchi matching
   useEffect(() => {
     const fetchCategories = async () => {
       try {
@@ -371,7 +417,16 @@ export default function NewSalePage() {
         }
       } catch (e) {}
     };
+    const fetchFullCatalog = async () => {
+      try {
+        const res = await productApi.getAll({ includeOutOfStock: 'true' });
+        if (res.success && Array.isArray(res.products)) {
+          setAllCatalogProducts(res.products);
+        }
+      } catch (e) {}
+    };
     fetchCategories();
+    fetchFullCatalog();
   }, []);
 
   const loadPosProducts = useCallback(async () => {
@@ -849,9 +904,14 @@ export default function NewSalePage() {
                             </button>
 
                             <div className="flex-1 min-w-0">
-                              <div className="flex items-center justify-between">
+                              <div className="flex items-center justify-between gap-1">
                                 <span className="text-xs font-bold text-gray-900 truncate">
                                   {item.productName}
+                                  {(item.productNameUrdu || item.matchedProductUrdu) ? (
+                                    <span className="font-urdu text-[11px] text-gray-600 ml-1.5">
+                                      ({item.matchedProductUrdu || item.productNameUrdu})
+                                    </span>
+                                  ) : null}
                                 </span>
                                 {hasMatch && (
                                   <span className="text-[8px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded-full font-bold flex-shrink-0 ml-1">
@@ -860,43 +920,72 @@ export default function NewSalePage() {
                                 )}
                                 {!hasMatch && (
                                   <span className="text-[8px] bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded-full font-bold flex-shrink-0 ml-1">
-                                    ⚠ Unmatched
+                                    ⚠ Select / Set Price
                                   </span>
                                 )}
                               </div>
 
-                              {hasMatch && item.matchedProductName !== item.productName && (
-                                <span className="text-[10px] text-emerald-600 block truncate">
-                                  → {item.matchedProductName}
+                              {item.originalText && item.originalText !== item.productName && (
+                                <span className="text-[10px] text-gray-500 font-urdu block truncate">
+                                  Parchi: {item.originalText}
                                 </span>
                               )}
 
-                              <div className="flex items-center gap-3 mt-1 text-[10px] text-gray-600">
-                                <span className="font-bold">Qty: {quantity} {item.unit || ''}</span>
-                                <span>×</span>
-                                <span className="font-bold text-kiryana-darkGreen">
-                                  Rs. {price > 0 ? price : '—'}
+                              {hasMatch && item.matchedProductName !== item.productName && (
+                                <span className="text-[10px] text-emerald-600 block truncate">
+                                  → {item.matchedProductName} {item.matchedProductStock !== null && item.matchedProductStock <= 0 ? '(Out of Stock • ختم)' : ''}
                                 </span>
+                              )}
+
+                              {allCatalogProducts.length > 0 && (
+                                <select
+                                  value={item.matchedProductId || ''}
+                                  onChange={(e) => linkScannedItemToProduct(idx, e.target.value)}
+                                  className="mt-1 w-full bg-white border border-gray-200 rounded-lg px-2 py-1 text-[10px] font-semibold text-gray-700"
+                                >
+                                  <option value="">
+                                    {hasMatch ? `Linked: ${item.matchedProductName}` : '-- پراڈکٹ منتخب کریں / Select Store Item --'}
+                                  </option>
+                                  {allCatalogProducts.map((prod) => (
+                                    <option key={prod._id} value={prod._id}>
+                                      {prod.name}{prod.nameUrdu ? ` (${prod.nameUrdu})` : ''} — Rs. {prod.sellingPrice || prod.pricePerUnit || 0}/{normalizeUnitName(prod.unit) || prod.unit} ({prod.currentStock > 0 ? `${prod.currentStock} left` : 'Out of Stock'})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+
+                              <div className="flex items-center flex-wrap gap-2 mt-1.5 text-[10px] text-gray-600">
+                                <label className="flex items-center gap-1 font-bold">
+                                  <span>Qty:</span>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    value={item.quantity}
+                                    onChange={(e) => updateScannedItemQty(idx, e.target.value)}
+                                    className="w-14 px-1.5 py-0.5 text-[11px] border border-gray-300 rounded-md font-mono font-bold bg-white"
+                                  />
+                                  <span>{item.unit || ''}</span>
+                                </label>
+                                <span>×</span>
+                                <label className="flex items-center gap-1 font-bold text-kiryana-darkGreen">
+                                  <span>Rs.</span>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    value={price > 0 ? price : ''}
+                                    placeholder="Price"
+                                    onChange={(e) => updateScannedItemPrice(idx, e.target.value)}
+                                    className={`w-20 px-1.5 py-0.5 text-[11px] border rounded-md font-mono font-bold bg-white ${
+                                      price <= 0 ? 'border-amber-400 ring-1 ring-amber-200' : 'border-gray-300'
+                                    }`}
+                                  />
+                                </label>
                                 {item.isRateListPriceApplied && (
                                   <span className="text-[8px] bg-blue-50 text-blue-600 px-1 py-0.5 rounded font-bold">
                                     Rate List
                                   </span>
                                 )}
                               </div>
-
-                              {/* Editable price for unmatched / zero price items */}
-                              {price <= 0 && (
-                                <div className="flex items-center gap-2 mt-1.5">
-                                  <span className="text-[10px] text-amber-700 font-bold">Price:</span>
-                                  <input
-                                    type="number"
-                                    step="any"
-                                    placeholder="Enter price"
-                                    className="w-24 px-2 py-1 text-[11px] border border-amber-300 rounded-lg font-mono font-bold bg-white"
-                                    onChange={(e) => updateScannedItemPrice(idx, e.target.value)}
-                                  />
-                                </div>
-                              )}
                             </div>
 
                             {/* Line Total */}

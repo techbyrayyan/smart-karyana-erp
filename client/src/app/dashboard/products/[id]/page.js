@@ -129,26 +129,43 @@ export default function ProductDetailPage() {
 
   const handleUpdate = async (e) => {
     e.preventDefault();
+    if (!name.trim()) {
+      setError('Product name is required');
+      return;
+    }
+
     setSaveLoading(true);
     setError('');
 
     try {
+      const safeSellPrice = Number.isFinite(Number(sellingPrice)) ? Number(sellingPrice) : 0;
+      const safePurchasePrice = Number.isFinite(Number(purchasePrice)) ? Number(purchasePrice) : 0;
+      const safeCurrentStock = Number.isFinite(Number(currentStock)) ? Number(currentStock) : 0;
+      const safeMinAlert = Number.isFinite(Number(minStockAlert)) ? Number(minStockAlert) : 5;
+
       const payload = {
         name: name.trim(),
         nameUrdu: nameUrdu.trim(),
         category,
-        purchasePrice: Number(purchasePrice),
-        sellingPrice: Number(sellingPrice),
-        currentStock: Number(currentStock),
+        purchasePrice: safePurchasePrice,
+        sellingPrice: safeSellPrice,
+        currentStock: safeCurrentStock,
         unit,
-        minStockAlert: Number(minStockAlert),
-        variations: variations.map((v) => ({
-          name: v.name,
-          unit: v.unit || unit,
-          multiplier: Number(v.multiplier) || 1,
-          price: Number(v.price),
-          isActive: true,
-        })),
+        minStockAlert: safeMinAlert,
+        variations: variations.map((v) => {
+          const mult = Number(v.multiplier) > 0 ? Number(v.multiplier) : 1;
+          const vUnit = v.unit || unit || 'KG';
+          const vPrice = v.price !== '' && v.price !== undefined && Number.isFinite(Number(v.price))
+            ? Number(v.price)
+            : safeSellPrice;
+          return {
+            name: String(v.name || '').trim() || `${mult} ${vUnit}`,
+            unit: vUnit,
+            multiplier: mult,
+            price: vPrice,
+            isActive: true,
+          };
+        }),
       };
 
       const res = await productApi.update(params.id, payload);

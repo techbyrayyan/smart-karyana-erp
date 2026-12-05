@@ -6,6 +6,7 @@ import { useLanguage } from '../../../context/LanguageContext';
 import { rateListApi } from '../../../lib/api';
 import LiveCameraCapture from '../../../components/camera/LiveCameraCapture';
 import { WEIGHT_PRESETS, getWeightPriceBreakdown, calculateLinePrice } from '../../../lib/pricingCalculator';
+import { preprocessInvoiceImage } from '../../../lib/imagePreprocess';
 import {
   Camera,
   Upload,
@@ -136,52 +137,15 @@ export default function RateListManagementPage() {
     }
   };
 
-  // High-Speed Image Compression helper (reduces 10MB to ~150KB for fast uploads)
-  const compressImage = async (file, maxWidth = 1280, quality = 0.75) => {
-    if (!file.type || !file.type.startsWith('image/')) return file;
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const img = new window.Image();
-        img.onload = () => {
-          let width = img.width;
-          let height = img.height;
-          if (width > maxWidth || height > maxWidth) {
-            if (width > height) {
-              height = Math.round((height * maxWidth) / width);
-              width = maxWidth;
-            } else {
-              width = Math.round((width * maxWidth) / height);
-              height = maxWidth;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(img, 0, 0, width, height);
-          canvas.toBlob(
-            (blob) => {
-              if (blob) {
-                const compressedFile = new File([blob], file.name || 'image.jpg', {
-                  type: 'image/jpeg',
-                  lastModified: Date.now(),
-                });
-                resolve(compressedFile);
-              } else {
-                resolve(file);
-              }
-            },
-            'image/jpeg',
-            quality
-          );
-        };
-        img.onerror = () => resolve(file);
-        img.src = e.target.result;
-      };
-      reader.onerror = () => resolve(file);
-      reader.readAsDataURL(file);
+  // Contrast-enhanced 2048px preprocessing for Urdu handwritten / printed rate list sheets
+  const compressImage = async (file) => {
+    if (!file || !file.type || !file.type.startsWith('image/')) return file;
+    const processed = await preprocessInvoiceImage(file, {
+      maxDimension: 2048,
+      quality: 0.9,
+      enhanceContrast: true,
     });
+    return processed?.file || file;
   };
 
   // Handle Gallery / File selection

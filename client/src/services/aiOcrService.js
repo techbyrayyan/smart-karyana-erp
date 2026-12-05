@@ -23,7 +23,7 @@ export function getCandidateModels() {
     .map((m) => m.trim())
     .filter(Boolean);
 
-  const defaultFallbacks = ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+  const defaultFallbacks = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
   const list = [
     ...(configuredModel ? [configuredModel] : []),
     ...envFallbacks,
@@ -59,11 +59,11 @@ async function checkModelAvailability(model, apiKey, signal) {
   return true;
 }
 
-function buildCatalogDigest(existingProducts = []) {
+function buildCatalogDigest(existingProducts = [], { includePrice = false } = {}) {
   if (!Array.isArray(existingProducts) || existingProducts.length === 0) return '';
   const sample = existingProducts
     .filter((p) => p && !p.isArchived && !p.isMerged)
-    .slice(0, 150)
+    .slice(0, 250)
     .map((p) => {
       const parts = [p.name];
       if (p.nameUrdu) parts.push(p.nameUrdu);
@@ -71,49 +71,70 @@ function buildCatalogDigest(existingProducts = []) {
       if (p.variant) parts.push(`var:${p.variant}`);
       if (p.packSize) parts.push(`size:${p.packSize}`);
       parts.push(`unit:${p.unit || 'KG'}`);
+      if (includePrice) {
+        const sell = Number(p.sellingPrice || p.pricePerUnit || p.salePrice || 0);
+        if (sell > 0) parts.push(`Rs.${sell}`);
+      }
       return `- ${parts.join(' | ')}`;
     });
   return sample.join('\n');
 }
 
-function buildInvoicePrompt(catalogDigest = '') {
+function buildInvoicePrompt(catalogDigest = '', { mode = 'purchase' } = {}) {
+  const isSaleParchi = mode === 'sale_parchi';
   return `
-You are an expert Pakistani / South Asian Kiryana & Wholesale Grocery Invoice and Cash Memo parser.
-Analyze this supplier invoice, thermal receipt, PDF bill, or handwritten grocery slip / parchi carefully.
-It may be in English, Urdu script, Roman Urdu, or mixed Urdu + English, printed or handwritten.
+You are an expert Pakistani / South Asian Kiryana Store & Urdu Handwriting OCR Specialist.
+Analyze this ${isSaleParchi ? 'customer order parchi / handwritten grocery slip' : 'supplier invoice, mandi bill, thermal receipt, PDF, or handwritten parchi'} carefully.
+Most local Kiryana slips are written FAST in messy cursive Urdu handwriting (Nastaliq / Shikasta / کچی لکھائی) on ruled/lined notebook paper (کاپی / رجسٹر) where dots (نقطے) may be missing, joined, or faded, OR in mixed Urdu + Roman Urdu + English.
 
-Extract EVERY single line item accurately without omitting any row (even on 50+ item invoices).
+HOW TO READ MESSY HANDWRITTEN URDU PARCHIS ACCURATELY:
+1. Ignore blue/red horizontal notebook margin lines; read line by line top-to-bottom carefully without skipping faint ink lines.
+2. Recognize common sloppy/fast Kiryana Urdu word shapes (even with missing dots or hurried strokes):
+   - چاول / چال / سادہ چاول / باسمتی چاول / ٹوٹا چاول -> Chawal / Rice (e.g. "چاول 2 کلو" = Chawal 2 KG)
+   - آٹا / آتا / اتا / گندم -> Atta / Wheat Flour (e.g. "آٹا 2 کلو" = Atta 2 KG)
+   - گھی / کھی / بناسپتی گھی -> Ghee / Banaspati (e.g. "گھی ایک" = Ghee 1 Packet or Piece)
+   - تیل / کوکنگ آئل / آئل -> Cooking Oil
+   - چینی / شکر / حینی -> Cheeni / Sugar
+   - دال چنا / چنے کی دال / دال چنہ / دال چاء -> Daal Chana
+   - دال مسور / لال دال -> Daal Masoor
+   - دال مونگ / پیلی دال -> Daal Moong
+   - دال ماش -> Daal Mash
+   - صابن / صان / لکس / ڈٹول / لائف بوائے -> Sabun / Soap (keep brand: Lux Sabun, Dettol Sabun, Lifebuoy Sabun)
+   - چائے / پتی / ٹپال / لپٹن -> Tea / Patti
+   - نمک, لال مرچ / مرچ, ہلدی, دھنیا, زیرہ, مصالحہ, سرف, شیمپو, بسکٹ, انڈے, دودھ, ماچس, دہی, مکھن.
+3. Convert ALL Urdu numerals & spoken Urdu quantity words accurately:
+   - Urdu digits: ۰=0, ۱=1, ۲=2, ۳=3, ۴=4, ۵=5, ۶=6, ۷=7, ۸=8, ۹=9, ٫=.
+   - Spoken words: ایک = 1, دو = 2, تین = 3, چار = 4, پانچ = 5, چھ = 6, سات = 7, آٹھ = 8, نو = 9, دس = 10, بارہ = 12.
+   - Fractions & halves: آدھا / ادھا / ۱/۲ / ½ + کلو = quantity 0.5, unit "KG" (or "آدھا کلو"); پاؤ / پاو / ۱/۴ / ¼ = quantity 1, unit "Pao" (or 0.25 KG); ڈیڑھ = 1.5; سوا = 1.25; ڈھائی / اڑھائی = 2.5.
+   - Units: کلو / کل / ک -> KG | گرام / گ -> Gram | پاؤ / پاو -> Pao | آدھا کلو -> Half KG | من -> Maund | لیٹر / لٹر -> Liter | ملی لیٹر -> ML | عدد / پیس / دانہ -> Piece | پیکٹ / پکٹ / پیک -> Packet | درجن -> Dozen | بوری -> Bori | پیٹی / کارٹن -> Peti | ڈبہ -> Box.
+   - If customer wrote ONLY an item + Urdu quantity word with NO unit word after items sold by packet/piece like "گھی ایک", look at the Shop Inventory Catalog below to infer the item's matching unit ("Packet" or "Piece" or "KG")! If no unit is clear on weight staples (چاول، آٹا، چینی، دال), default weight unit to "KG".
 
-Common Kiryana / Pakistani grocery equivalences & units:
-- Sabun / saboon / صابن = Soap
-- Cheeni / chini / چینی = Sugar
-- Aata / atta / آٹا = Wheat Flour
-- Chawal / چاول = Rice
-- Daal / dal / دال = Lentils / Pulses
-- Ghee / گھی = Cooking Ghee
-- Tail / تیل = Cooking Oil
-- Units: KG (کلو), Gram (گرام), MG (ملی گرام), Pao (پاؤ = 0.25 KG), Half KG (آدھا کلو = 0.5 KG), Maund (من = 40 KG), Liter (لیٹر), ML, Piece (عدد/پیس), Packet (پیکٹ), Dozen (درجن), Bori (بوری), Peti (پیٹی), Box (ڈبہ).
+FEW-SHOT EXAMPLES OF MESSY HANDWRITTEN URDU LINES:
+- Line: "چاول ۲ کلو" -> originalText: "چاول 2 کلو", normalizedName: "Chawal", productNameUrdu: "چاول", quantity: 2, unit: "KG", unitPrice: null
+- Line: "گھی ایک" -> originalText: "گھی ایک", normalizedName: "Ghee", productNameUrdu: "گھی", quantity: 1, unit: "Packet", unitPrice: null
+- Line: "دال چنا آدھا کلو" -> originalText: "دال چنا آدھا کلو", normalizedName: "Daal Chana", productNameUrdu: "دال چنا", variant: "Chana", quantity: 0.5, unit: "KG", unitPrice: null
+- Line: "آٹا 2 کلو" -> originalText: "آٹا 2 کلو", normalizedName: "Atta", productNameUrdu: "آٹا", quantity: 2, unit: "KG", unitPrice: null
 
 CRITICAL ACCURACY RULES:
-1. Preserve "originalText" exactly as written/printed on the invoice line (in Urdu, Roman Urdu, or English), AND provide a clean "normalizedName" (English/common grocery name) plus "productNameUrdu" if applicable.
-2. NEVER invent or fabricate unreadable numbers or names! If a rate, quantity, or name is unreadable/missing, set that numeric field to null (NOT a guessed price), lower its fieldConfidence (< 0.6), and explain in "warnings".
-3. Convert Urdu numerals (۱,۲,۳,۴,۵,۶,۷,۸,۹,۰) and written fractions (آدھا = 0.5, پاؤ = 0.25, ڈیڑھ = 1.5, اڑھائی = 2.5) to standard JSON numbers.
-4. Keep pack size, variant, and brand distinct (e.g., "Lux Sabun 100g" vs "Lux Sabun 125g", "Rice" vs "Rice Tota").
-5. Provide "alternatives" (up to 2) if an unreadable or handwritten word could be read in two ways.
-${catalogDigest ? `\nExisting Shop Inventory Catalog (use exact product names when clearly matching an existing SKU, without forcing mismatches):\n${catalogDigest}\n` : ''}
+1. Preserve "originalText" in Urdu/Roman/English exactly as seen on the slip, provide clean "normalizedName" AND ALWAYS populate accurate Urdu "productNameUrdu".
+2. NEVER invent or fabricate unreadable numbers or prices! ${isSaleParchi ? 'Customer parchis rarely show prices—set unitPrice and lineTotal to null unless explicitly written on the slip (system looks up live Shop Rate List prices).' : 'If a purchase rate, quantity, or name is unreadable/missing, set that numeric field to null (NEVER guess selling price as purchase price), lower fieldConfidence (< 0.6), and explain in "warnings".'}
+3. When a handwritten item clearly corresponds to an item in the Shop Inventory Catalog below (e.g. handwritten "چاول" -> catalog "Sada Chawal | سادہ چاول"), you may use the clean base/catalog name while preserving raw Urdu in "originalText" and "productNameUrdu". NEVER merge different items or variants (e.g. NEVER map "دال چنا" to "دال مسور", or "ٹوٹا چاول" to "باسمتی چاول", or "Lux Sabun" to "Dove Sabun").
+4. Extract EVERY visible line item without skipping any row (even on 50+ item lists).
+5. Provide "alternatives" (up to 2) if a sloppy handwritten word could reasonably be read in two ways.
+${catalogDigest ? `\nExisting Shop Inventory Catalog (match carefully against these exact shop items & Urdu names):\n${catalogDigest}\n` : ''}
 Return ONLY a strict JSON object matching this exact schema:
 {
-  "supplierName": "Supplier / mandi shop name or null if unreadable",
+  "supplierName": "Supplier / customer / shop name or null if unreadable",
   "invoiceNumber": "Invoice / memo number if visible, else null",
   "invoiceDate": "YYYY-MM-DD formatted date if visible, else null",
   "language": "en | ur | roman_ur | mixed",
   "documentType": "printed_invoice | handwritten_parchi | thermal_receipt | pdf_bill",
   "items": [
     {
-      "originalText": "Raw line text as written on the invoice",
+      "originalText": "Raw line text as written on the invoice/parchi",
       "normalizedName": "Clean normalized English/Roman name",
       "productName": "Same as normalizedName",
-      "productNameUrdu": "Urdu script name if present or standard Urdu equivalent, else empty string",
+      "productNameUrdu": "Urdu script name (e.g. چاول, آٹا, گھی, دال چنا)",
       "brand": "Brand name if visible, else empty string",
       "variant": "Variant if visible (e.g. Tota, Super, Chana, Masoor), else empty string",
       "packSize": "Pack size if printed (e.g. 100g, 190g, 1L), else empty string",
@@ -522,9 +543,25 @@ export function enrichParsedInvoiceItems(rawItems = [], existingProducts = [], o
         warnings: Array.isArray(item.warnings) ? [...item.warnings] : [],
         alternatives: Array.isArray(item.alternatives) ? item.alternatives : [],
         matchStatus: matchRes.status,
+        needsProductSelection: matchRes.status === 'ambiguous',
+        candidateMatches: (matchRes.candidates || []).map((c) => ({
+          _id: c.product._id,
+          productId: c.product.productId,
+          name: c.product.name,
+          nameUrdu: c.product.nameUrdu || '',
+          brand: c.product.brand || '',
+          variant: c.product.variant || '',
+          packSize: c.product.packSize || '',
+          unit: c.product.unit,
+          sellingPrice: c.product.sellingPrice || c.product.pricePerUnit || c.product.salePrice || 0,
+          currentStock: c.product.currentStock,
+          score: c.score,
+          reason: c.reason,
+        })),
         matchedProductId: bestMatch ? bestMatch._id : null,
         matchedDisplayId: bestMatch ? bestMatch.productId : null,
         matchedProductName: bestMatch ? bestMatch.name : null,
+        matchedProductUrdu: bestMatch ? bestMatch.nameUrdu || '' : '',
         matchedProductUnit: bestMatch ? bestMatch.unit : null,
         matchedProductVariations: bestMatch ? bestMatch.variations || [] : [],
         matchedProductStock: bestMatch ? bestMatch.currentStock : null,
@@ -657,8 +694,8 @@ export async function parseInvoiceImages(imageFiles, options = {}) {
   if (shopId) filter.shopId = shopId;
   const existingProducts = await Product.find(filter).lean();
 
-  const digest = buildCatalogDigest(existingProducts);
-  const prompt = buildInvoicePrompt(digest);
+  const digest = buildCatalogDigest(existingProducts, { includePrice: mode === 'sale_parchi' });
+  const prompt = buildInvoicePrompt(digest, { mode });
   const { parsed: parsedInvoice, modelUsed } = await callGeminiVision(prompt, imageFiles);
 
   const enrichedItems = enrichParsedInvoiceItems(parsedInvoice.items || [], existingProducts, { mode });

@@ -66,6 +66,7 @@ import { verifyAuth } from '../src/lib/authHelper.js';
 import { signJwtToken, ServerConfigError } from '../src/lib/jwt.js';
 import { planShopIsolationMigration } from '../src/services/shopMigrationService.js';
 const { GET: getProductsRoute, POST: postProductsRoute } = await import('../src/app/api/products/route.js');
+const { PUT: putProductByIdRoute } = await import('../src/app/api/products/[id]/route.js');
 const { POST: postRateListConfirmRoute } = await import('../src/app/api/ratelist/confirm/route.js');
 const { GET: getCategoriesRoute } = await import('../src/app/api/categories/route.js');
 const { POST: postManualPurchaseRoute } = await import('../src/app/api/purchases/manual/route.js');
@@ -1013,4 +1014,88 @@ test('Add Product & Rate List Confirm prevent duplicates while keeping distinct 
   });
   await User.schema.s.hooks.execPre('save', testUserDoc, []);
   assert.ok(testUserDoc.password.startsWith('$2'));
+});
+
+test('Product PUT /api/products/[id] updates daal masoor without 500 error & handwritten Urdu parchi matches Sada Chawal, Ghee, Daal Chana, Atta accurately', async () => {
+  const shopId = new mongoose.Types.ObjectId();
+  const userId = new mongoose.Types.ObjectId();
+  harness.db.shopprofiles.push({ _id: shopId, storeName: 'Qamar Kiryana', ownerName: 'owner_ur' });
+  harness.db.users.push({ _id: userId, username: 'owner_ur', role: 'owner', isActive: true, tokenVersion: 0, shopId });
+  const token = signJwtToken({ userId, tokenVersion: 0 });
+  const authHeaders = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+  // 1. Seed Daal Masoor & edit with blank variation name / stock correction (must succeed 200 without 500)
+  const masoorId = new mongoose.Types.ObjectId();
+  harness.db.products.push({
+    _id: masoorId,
+    productId: 101,
+    shopId,
+    name: 'daal masoor',
+    nameUrdu: 'دال مسور',
+    category: 'daal',
+    unit: 'KG',
+    unitType: 'weight',
+    purchasePrice: 280,
+    sellingPrice: 340,
+    currentStock: 10,
+    stockStatus: 'in_stock',
+    isArchived: false,
+    isMerged: false,
+  });
+
+  const putRes = await putProductByIdRoute(
+    new Request(`http://localhost/api/products/${masoorId}`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'daal masoor',
+        nameUrdu: 'دال مسور',
+        category: 'daal',
+        purchasePrice: 290,
+        sellingPrice: 350,
+        currentStock: 15,
+        unit: 'KG',
+        minStockAlert: 3,
+        variations: [{ name: '', unit: 'KG', multiplier: 1, price: '' }],
+      }),
+    }),
+    { params: { id: String(masoorId) } }
+  );
+  assert.equal(putRes.status, 200, 'PUT /api/products/[id] must cleanly sanitize variations & return 200');
+  const putBody = await putRes.json();
+  assert.equal(putBody.product.currentStock, 15);
+  assert.equal(putBody.product.sellingPrice, 350);
+  assert.equal(putBody.product.variations[0].name, '1 KG');
+
+  // 2. Handwritten Urdu Parchi test matching real customer parchi:
+  // "چاول 2 کلو", "گھی ایک", "دال چنا آدھا کلو", "آٹا 2 کلو"
+  const sadaChawalId = new mongoose.Types.ObjectId();
+  const gheeId = new mongoose.Types.ObjectId();
+  const daalChanaId = new mongoose.Types.ObjectId();
+  const attaId = new mongoose.Types.ObjectId();
+
+  const urCatalog = [
+    ...harness.db.products,
+    { _id: sadaChawalId, productId: 102, shopId, name: 'Sada Chawal', nameUrdu: 'سادہ چاول', unit: 'KG', sellingPrice: 300, currentStock: 50, isArchived: false, isMerged: false },
+    { _id: gheeId, productId: 103, shopId, name: 'Ghee', nameUrdu: 'گھی', unit: 'Packet', sellingPrice: 570, currentStock: 20, isArchived: false, isMerged: false },
+    { _id: daalChanaId, productId: 104, shopId, name: 'Daal Chana', nameUrdu: 'دال چنا', variant: 'chana', unit: 'KG', sellingPrice: 320, currentStock: 30, isArchived: false, isMerged: false },
+    { _id: attaId, productId: 105, shopId, name: 'Atta', nameUrdu: 'آٹا', unit: 'KG', sellingPrice: 150, currentStock: 40, isArchived: false, isMerged: false },
+  ];
+
+  const parchiItems = [
+    { originalText: 'چاول 2 کلو', normalizedName: 'Chawal', productNameUrdu: 'چاول', quantity: 2, unit: 'KG', unitPrice: null },
+    { originalText: 'گھی ایک', normalizedName: 'Ghee', productNameUrdu: 'گھی', quantity: 1, unit: 'Packet', unitPrice: null },
+    { originalText: 'دال چنا آدھا کلو', normalizedName: 'Daal Chana', productNameUrdu: 'دال چنے', variant: 'چنا', quantity: 0.5, unit: 'KG', unitPrice: null },
+    { originalText: 'آٹا 2 کلو', normalizedName: 'Atta', productNameUrdu: 'آٹا', quantity: 2, unit: 'KG', unitPrice: null },
+  ];
+
+  const enrichedParchi = enrichParsedInvoiceItems(parchiItems, urCatalog, { mode: 'sale_parchi' });
+  assert.equal(String(enrichedParchi[0].matchedProductId), String(sadaChawalId), 'Chawal must auto-match Sada Chawal');
+  assert.equal(enrichedParchi[0].lineTotal, 600);
+  assert.equal(String(enrichedParchi[1].matchedProductId), String(gheeId), 'Ghee matched');
+  assert.equal(enrichedParchi[1].lineTotal, 570);
+  assert.equal(String(enrichedParchi[2].matchedProductId), String(daalChanaId), 'دال چنا must match Daal Chana and NEVER Daal Masoor');
+  assert.equal(enrichedParchi[2].lineTotal, 160);
+  assert.equal(String(enrichedParchi[3].matchedProductId), String(attaId), 'Atta matched');
+  assert.equal(enrichedParchi[3].lineTotal, 300);
 });
